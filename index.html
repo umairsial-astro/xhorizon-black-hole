@@ -17,6 +17,11 @@
   .hzn-root, .hzn-root *{ box-sizing:border-box; }
   .hzn-root{ position:fixed; inset:0; background:var(--hzn-bg); overflow:hidden; font-family:var(--hzn-sans); color:var(--hzn-ink); -webkit-font-smoothing:antialiased; }
   @supports (height:100dvh){ .hzn-root{ height:100dvh; } }
+  .embeddedLab .hzn-root .hzn-topbar{top:88px}
+  .embeddedLab .hzn-root .hzn-brand{display:none}
+  .embeddedLab .hzn-root .hzn-panel{top:136px}
+  .embeddedLab .hzn-root .hzn-tginfo{top:136px}
+  .embeddedLab .hzn-root .hzn-ctl{top:174px}
   .hzn-root #hzn-canvas{ position:absolute; inset:0; width:100%; height:100%; display:block; touch-action:none; }
   .hzn-root #hzn-fx{ position:absolute; inset:0; width:100%; height:100%; pointer-events:none; z-index:4; }
   .hzn-root button{ font-family:inherit; color:inherit; }
@@ -260,7 +265,7 @@
   </div>
 
   <div class="hzn-tginfo" id="hznTgInfo"></div>
-  <div id="hznRuntime" style="position:absolute;left:16px;bottom:42px;z-index:8;padding:7px 10px;border-radius:999px;background:rgba(8,8,10,.58);backdrop-filter:blur(12px);font:9px var(--hzn-mono);letter-spacing:.08em;color:rgba(255,255,255,.62);pointer-events:none">LOCAL GPU · HYBRID SOLVER OFFLINE</div>
+  <div id="hznRuntime" style="position:absolute;left:16px;bottom:42px;z-index:8;padding:7px 10px;border-radius:999px;background:rgba(8,8,10,.58);backdrop-filter:blur(12px);font:9px var(--hzn-mono);letter-spacing:.08em;color:rgba(255,255,255,.62);pointer-events:none">GPU LIVE · HYBRID SOLVER OFFLINE</div>
   <div class="hzn-toast" id="hznToast"></div>
   <div class="hzn-ctl" id="hznCtl">
     <span class="hzn-ctl-l">Time</span>
@@ -522,7 +527,11 @@ function updateStats(){
 const canvas = $('hzn-canvas');
 const renderer = new THREE.WebGLRenderer({ canvas, antialias:false, powerPreference:'high-performance' });
 let DPR = Math.min(window.devicePixelRatio || 1, isSmallScreen ? 1.25 : 1.65);
-let adaptiveScale = 1;
+const pixelScale = budget => Math.min(1, Math.sqrt(budget / (innerWidth*innerHeight))/DPR);
+let adaptiveScale = pixelScale(105000);
+if (window.self !== window.top) {
+  document.documentElement.classList.add('embeddedLab');
+}
 renderer.setPixelRatio(DPR * adaptiveScale);
 renderer.setSize(window.innerWidth, window.innerHeight);
 
@@ -677,7 +686,8 @@ float ergoR(vec3 p){
 }
 
 void main(){
-  vec2 uv = (gl_FragCoord.xy - 0.5*iResolution.xy) / iResolution.y;
+  if(uRemoteKerrActive > 0.5){gl_FragColor=texture2D(uRemoteKerrMap,vec2(vUv.x,1.0-vUv.y));return;}
+  vec2 uv = (vUv-0.5)*vec2(iResolution.x/iResolution.y,1.0);
   vec3 dir = normalize(camMat * vec3(uv * uFov, 1.5));
   vec3 pos = camPos;
   vec3 vel = dir;
@@ -699,7 +709,9 @@ void main(){
     if(r < uHor){ captured = true; break; }
     if(r > uBound){ break; }
 
-    float dt = clamp(0.16*(r-0.6), 0.012, uMaxDt);
+    // Longer steps only where the field changes slowly.
+    float dt = clamp(0.16*(r-0.6), 0.012, max(uMaxDt,0.085*r));
+    if(r > max(18.0,uDiskOuter+1.0) && dot(pos,vel)>0.0) break;
 
     vec3 a1 = gravAccel(pos, h2);
     vec3 velMid = normalize(vel + a1*dt*0.5);
@@ -718,7 +730,7 @@ void main(){
 
     vec3 newPos = pos + velNew*dt;
 
-    if(uTidal > 0.5 && r < 17.0){
+    if(uTidal > 0.5 && r < 17.0 && abs(r - 15.0*exp(-2.708*pow(fract(iTime/16.0),1.3))) < 5.5){
       color += starGlow(posMid)*dt*3.2*transmittance;
     }
 
@@ -794,7 +806,7 @@ void main(){
   }
 
   vec3 finalColor = max(color, 0.0);
-  if(uRemoteKerrActive > 0.5){ finalColor = texture2D(uRemoteKerrMap, vec2(vUv.x, 1.0-vUv.y)).rgb; }
+
   gl_FragColor = vec4(finalColor, 1.0);
 }
 `;
@@ -845,6 +857,7 @@ void main(){
 `;
 
 const uniforms = {
+  uRemoteKerrMap:{value:null},uRemoteKerrActive:{value:0},
   iResolution:{ value:new THREE.Vector2(window.innerWidth,window.innerHeight) },
   iTime:{ value:0 },
   camPos:{ value:new THREE.Vector3() },
@@ -864,14 +877,14 @@ const blurMaterial = new THREE.ShaderMaterial({ uniforms:blurUniforms, vertexSha
 const compUniforms = { uScene:{ value:null }, uBloom:{ value:null }, uBloomStrength:{ value:0.7 } };
 const compMaterial = new THREE.ShaderMaterial({ uniforms:compUniforms, vertexShader:commonVertex, fragmentShader:compositeFragment });
 
-const rtOpts = { minFilter:THREE.LinearFilter, magFilter:THREE.LinearFilter, depthBuffer:false, stencilBuffer:false, type:THREE.HalfFloatType };
+const rtOpts = { minFilter:THREE.LinearFilter, magFilter:THREE.LinearFilter, depthBuffer:false, stencilBuffer:false, type:renderer.extensions.has("EXT_color_buffer_float")?THREE.HalfFloatType:THREE.UnsignedByteType };
 let rtScene, rtA, rtB;
 function buildTargets(){
   [rtScene, rtA, rtB].forEach(rt => rt && rt.dispose());
   const w = Math.max(2, Math.floor(window.innerWidth*DPR*adaptiveScale));
   const h = Math.max(2, Math.floor(window.innerHeight*DPR*adaptiveScale));
   rtScene = new THREE.WebGLRenderTarget(w, h, rtOpts);
-  const bw = Math.max(2, Math.floor(w/2)), bh = Math.max(2, Math.floor(h/2));
+  const bw = Math.max(2, Math.floor(w/3)), bh = Math.max(2, Math.floor(h/3));
   rtA = new THREE.WebGLRenderTarget(bw, bh, rtOpts);
   rtB = new THREE.WebGLRenderTarget(bw, bh, rtOpts);
   blurUniforms.uTexel.value.set(1/bw, 1/bh);
@@ -892,7 +905,7 @@ function renderFrame(){
     renderer.render(scene, camera);
     quad.material = blurMaterial;
     let src = rtA, dst = rtB;
-    for(let i=0;i<(isLowPower?1:2);i++){
+    for(let i=0;i<(isLowPower||adaptiveScale<.65?1:2);i++){
       blurUniforms.uTex.value = src.texture; blurUniforms.uDir.value.set(1,0);
       renderer.setRenderTarget(dst); renderer.render(scene, camera);
       [src,dst] = [dst,src];
@@ -2418,12 +2431,13 @@ tgBtn.addEventListener('click', () => setMode(mode==='tg' ? 'lab' : 'tg'));
    ========================================================================= */
 let lastT = 0, obsTick = 0, simTime = 0;
 let perfFrames = 0, perfLast = performance.now(), lastScaleChange = 0, qualityScale = 1;
-let animationQueued = false;
+let animationQueued = false, hadFx=false, inView=true;
+new IntersectionObserver(([e])=>{inView=e.isIntersecting;if(inView)queueAnimate()}).observe(canvas);
 function queueAnimate(){ if(animationQueued) return; animationQueued=true; requestAnimationFrame(() => { animationQueued=false; animate(); }); }
 function animate(){
   const t = clock.getElapsedTime();
   const dt = Math.min(.05, t-lastT); lastT = t;
-  if(document.hidden) return;
+  if(document.hidden || !inView || renderer.getContext().isContextLost()) return;
   simTime += dt * simSpeed;
   uniforms.iTime.value = simTime;
   perfFrames++;
@@ -2455,21 +2469,21 @@ function animate(){
   renderFrame();
   window.__hznFrame = true;
   render3D(simTime, tg);
-  drawFx(simTime);
+  if(tg || hadFx) drawFx(simTime); hadFx=tg;
   const now = performance.now();
-  if(now - perfLast > 2200){
+  if(now - perfLast > 1250){
     const fps = perfFrames / Math.max(.001, (now-perfLast)/1000);
-    const desired = fps < 42 ? Math.max(.62, adaptiveScale * .88) : (fps > 57 ? Math.min(1, adaptiveScale * 1.04) : adaptiveScale);
+    const desired = fps < 25 ? Math.max(pixelScale(38000), adaptiveScale*Math.max(.58, Math.sqrt(fps/30))) : fps > 47 ? Math.min(pixelScale(1800000),adaptiveScale*1.18) : adaptiveScale;
     const targetQuality = fps < 28 ? .55 : (fps < 38 ? .7 : (fps < 48 ? .85 : 1));
     qualityScale += (targetQuality-qualityScale)*.35;
     uniforms.uSteps.value = Math.max(150, Math.round(state.steps*qualityScale));
-    if(Math.abs(desired-adaptiveScale) > .025 && now-lastScaleChange > 5000){
+    if(Math.abs(desired-adaptiveScale) > .012 && now-lastScaleChange > 1400){
       adaptiveScale = desired; FDPR = Math.min(window.devicePixelRatio || 1, 2)*adaptiveScale;
       renderer.setPixelRatio(DPR*adaptiveScale); renderer.setSize(window.innerWidth,window.innerHeight,false);
       if(r3){ r3.setPixelRatio(DPR*adaptiveScale); r3.setSize(window.innerWidth,window.innerHeight,false); U3.uPtScale.value=1.5*window.innerHeight*DPR*adaptiveScale; }
       sizeFx(); buildTargets(); lastScaleChange=now;
     }
-    const status = $('hznRuntime'); if(status) status.textContent = `LOCAL GPU · ${Math.round(fps)} FPS · ${Math.round(DPR*adaptiveScale*100)/100}× DPR · ${Math.round(uniforms.uSteps.value)} RAY STEPS · ${computeConnected?'REMOTE CONNECTED':'REMOTE OFFLINE'}`;
+    const status = $('hznRuntime'); if(status) status.textContent = `GPU LIVE · ${Math.round(fps)} FPS · ${Math.round(DPR*adaptiveScale*100)/100}× DPR · ${Math.round(uniforms.uSteps.value)} RAY STEPS · ${computeConnected?'REMOTE CONNECTED':'REMOTE OFFLINE'}`;
     perfFrames=0; perfLast=now;
   }
   queueAnimate();
@@ -2494,7 +2508,7 @@ canvas.addEventListener('webglcontextlost', (e) => {
 });
 canvas.addEventListener('webglcontextrestored', () => {
   try {
-    buildTargets(); pushUniforms();
+    buildTargets(); pushUniforms(); queueAnimate();
     const status = $('hznRuntime'); if(status) status.textContent = 'GPU ENGINE · RESTORED';
   } catch(err) {
     const status = $('hznRuntime'); if(status) status.textContent = 'GPU RESTORE FAILED · RELOAD REQUIRED';
