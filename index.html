@@ -46,6 +46,7 @@
     .embeddedLab .hzn-root .hzn-ctl{top:calc(var(--lab-info) + 31px)}
   }
   .hzn-root #hzn-canvas{ position:absolute; inset:0; width:100%; height:100%; display:block; touch-action:none; }
+  .hzn-root{user-select:none;-webkit-user-select:none}
   .hzn-root #hzn-fx{ position:absolute; inset:0; width:100%; height:100%; pointer-events:none; z-index:4; }
   :where(.hzn-root) button{ font-family:inherit; color:inherit; }
 
@@ -1772,13 +1773,13 @@ function initEject(o, kind){
 function dropObject(type, d, ang){
   const p = proto[type];
   const o = Object.assign({}, p, { id:nextId++, d, ang, age:0, dis:0, trail:[], trailT:0, clock:0, frag:null, born:performance.now()/1000 });
-  objs.push(o); initSim(o); build3D(o);tgStats.reset();
-  if(objs.length > 14){ const old = objs.shift(); dispose3D(old); if(selected===old) closeObs(); }
+  objs.push(o); initSim(o); if(groundHost.active)groundHost.send({add:o});else build3D(o);tgStats.reset();
+  if(objs.length > 14){ const old = objs.shift();groundHost.send({id:old.id,op:'remove'}); dispose3D(old); if(selected===old) closeObs(); }
   selectObject(o);
 }
 function selectObject(o){ selected = o; renderObs(true); }
 function closeObs(){ selected = null; OBS.classList.remove('is-open'); }
-function removeObject(o){ tgStats.reset();dispose3D(o); objs = objs.filter(x => x!==o); if(selected===o) closeObs(); }
+function removeObject(o){ tgStats.reset();groundHost.send({id:o.id,op:'remove'});dispose3D(o); objs = objs.filter(x => x!==o); if(selected===o) closeObs(); }
 
 function pickObject(px,py){
   let best = null, bd = 34;
@@ -1814,8 +1815,8 @@ function renderObs(full){
     if(o.type==='massive' && !o.sn) h += '<button class="hzn-mini is-main" id="bSN" type="button">Trigger supernova</button>';
     h += '<button class="hzn-mini" id="bRm" type="button">Remove</button>';
     b.innerHTML = h;
-    if($('bMerge')) $('bMerge').addEventListener('click', () => { o.age = Math.max(o.age, 6.99); });
-    if($('bSN')) $('bSN').addEventListener('click', () => { o.sn = true; initEject(o,'sn'); renderObs(true); });
+    if($('bMerge')) $('bMerge').addEventListener('click', () => { o.age = Math.max(o.age, 6.99);groundHost.send({id:o.id,op:'merge'}); });
+    if($('bSN')) $('bSN').addEventListener('click', () => { o.sn = true; initEject(o,'sn');groundHost.send({id:o.id,op:'explode'}); renderObs(true); });
     $('bRm').addEventListener('click', () => removeObject(o));
   }
   $('obsStats').innerHTML = rows;
@@ -2214,7 +2215,7 @@ const EARTH_URIS = { day:'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wB
 const EARTH = { night:null, clouds:null };
 function loadEarth(){
   const L = new THREE.TextureLoader();
-  const apply = () => { for(const o of objs) if(o.type==='earth') build3D(o); };
+  const apply = () => { for(const o of objs) if(o.type==='earth'&&!groundHost.active) build3D(o); };
   L.load(EARTH_URIS.day, tx => { tx.wrapS = THREE.RepeatWrapping; tx.anisotropy = 8; TEXC.earth = tx; apply(); });
   L.load(EARTH_URIS.night, tx => { tx.wrapS = THREE.RepeatWrapping; EARTH.night = tx; apply(); });
   L.load(EARTH_URIS.clouds, tx => { tx.wrapS = THREE.RepeatWrapping; EARTH.clouds = tx; apply(); });
@@ -2699,6 +2700,7 @@ function buildTray(){
     pen.addEventListener('click', e => { e.stopPropagation(); openEdit(proto[k], true); });
     tile.addEventListener('pointerdown', e => {
       if(e.target.closest('.hzn-pencil')) return;
+      if(e.pointerType!=='touch'){e.preventDefault();tile.setPointerCapture(e.pointerId)}
       drag = { type:k, sx:e.clientX, sy:e.clientY, active:false, hit:null, touch:e.pointerType==='touch', id:e.pointerId };
     });
   }
@@ -2730,7 +2732,14 @@ function endDrag(drop){
   GHOST.style.display = 'none'; document.body.style.touchAction = '';
   drag = null;
 }
-window.addEventListener('pointerup', () => endDrag(true));
+window.addEventListener('blur',()=>endDrag(false));
+window.addEventListener('pointerup', e=>{
+  if(!drag||drag.id!==e.pointerId)return;
+  if(!overTray(e.clientY)&&e.clientY<drag.sy-8){
+    drag.active=true;drag.hit=unproj(e.clientX,e.clientY-(drag.touch?54:0));
+  }else if(overTray(e.clientY))drag.hit=null;
+  endDrag(true);
+});
 window.addEventListener('pointercancel', () => endDrag(false));
 
 /* edit sheet (pencil) ----------------------------------------------- */
@@ -2748,7 +2757,7 @@ function openEdit(o, isProto){
   const bind = (id,key,lo,hi,fmt,cur) => {
     const s = $(id); if(!s) return;
     s.min = lo; s.max = hi; s.step = .01; s.value = Math.log10(cur());
-    const upd = () => { o[key] = Math.pow(10, +s.value); $(id+'V').textContent = fmt(o[key]); if(isBH){ o.R = 2.953*o.M; } derive(); if(isProto) refreshThumb(o); else { if(selected===o) renderObs(true); if(o.g3) build3D(o); } };
+    const upd = () => { o[key] = Math.pow(10, +s.value); $(id+'V').textContent = fmt(o[key]); if(isBH){ o.R = 2.953*o.M; } derive(); if(isProto) refreshThumb(o); else { if(selected===o) renderObs(true); if(groundHost.active)groundHost.edit(o);else if(o.g3) build3D(o); } };
     s.addEventListener('input', upd); $(id+'V').textContent = fmt(cur());
   };
   bind('edM','M',-7,12.5,v=>(v<.1?v.toExponential(1):v.toPrecision(3))+' M☉',()=>o.M);
@@ -2760,7 +2769,7 @@ function openEdit(o, isProto){
   $('edDone').addEventListener('click', () => EDIT.classList.remove('is-open'));
   $('edReset').addEventListener('click', () => {
     Object.assign(o, TYPES[o.type] ? TYPES[o.type] : {}); 
-    if(isProto) refreshThumb(o); else if(selected===o) renderObs(true);
+    if(isProto) refreshThumb(o); else {if(groundHost.active)groundHost.edit(o);else build3D(o);if(selected===o) renderObs(true);}
     openEdit(o,isProto);
   });
 }
@@ -2785,7 +2794,7 @@ function setMode(m){
   if(m==='tg'){ TGV.angle = auto + dragAngle; if(innerWidth<=860) openPanel(false); hint.textContent = innerWidth<=640 ? 'Drag objects up onto the field · tap one to analyse' : 'Drag an object onto the field · tap an object to analyse · scroll to zoom'; }
   else { dragAngle = TGV.angle - auto; closeObs(); EDIT.classList.remove('is-open'); hint.textContent = 'Drag to orbit · Scroll to zoom'; drag = null; GHOST.style.display = 'none'; }
   tgStats.reset();
-  if(m==='tg'){curDist=TGV.dist;curH=TGV.h;}
+  if(m==='tg'){curDist=TGV.dist;curH=TGV.h;groundHost.open()}else groundHost.pause();
   mode = m;queueAnimate(); root.classList.toggle('is-tg', m==='tg'); tgBtn.classList.toggle('is-on', m==='tg');
   $('hznTGlbl').textContent = m==='tg' ? 'Back to lab' : 'Testing ground';
 }
@@ -3642,6 +3651,243 @@ const cachedLab=(()=>{
 
 // Time the object loop independently of the accretion disk. Count a frame only
 // after both lensed object passes and the matching overlay have been submitted.
+// The object simulation has its own frame clock. It uses the same physics,
+// mesh builders, deflection table and two image passes as the inline renderer.
+function objectScene(init){
+ const {cv3,FX,assets,state,ATAB,isConstrainedDevice}=init;
+ const {G,C,MSUN,GEARTH,GM,SIMK,CAPV,DEEP,PLANETS,SHORT,TYPES,PLANET_PAL,BODY_VS,BODY_FS,PTS_VS,PTS_FS,CH_VS,CH_FS,EARTH_URIS}=assets;
+ const cpv=new THREE.Vector3(),cF=new THREE.Vector3(),cR=new THREE.Vector3(),cU=new THREE.Vector3();
+ const mode='tg',TGV={angle:0};
+ let FW=init.w,FH=init.h,FDPR=init.dpr,DPR=init.dpr,curDist=110,curH=64;
+ const fctx=FX.getContext('2d',{alpha:true,willReadFrequently:true});
+ const TEXC={},EARTH={clouds:null,night:null};
+ let objs=[],flares=[],selected=null,drag=null,staticRings='';
+ let simSpeed=1,jetOn=true,jetT=0,jetFront=0,jetBoost=0,mergeEvolve=false;
+ let on=false,queued=false,prev=0,clock=0,lastReport=0,seen=false,ack=true;
+ let intervals=[],start=0,last=0,spent=0,tag='',drawn=0;
+ const post=data=>self.postMessage(data);
+ const toast=msg=>post({toast:msg});
+ function renderObs(){lastReport=0}
+ function closeObs(){selected=null}
+ function merged(mass,spin){post({evolve:{mass,spin}})}
+ const MAXD = 4000, GD = { o:new Int16Array(MAXD), i:new Int16Array(MAXD) };
+const SPK = 700, spk = { x:new Float32Array(SPK), y:new Float32Array(SPK), z:new Float32Array(SPK), vx:new Float32Array(SPK), vy:new Float32Array(SPK), vz:new Float32Array(SPK), l:new Float32Array(SPK), m:new Float32Array(SPK) };
+let spkI = 0, diskShine = 0;
+const gws = [];
+let r3 = null, scene3 = null, cam3 = null, r3Shown = false;
+const aTex = new THREE.DataTexture(new Float32Array(512*4), 512, 1, THREE.RGBAFormat, THREE.FloatType);
+for(let i=0;i<512;i++) aTex.image.data[i*4] = ATAB[i];
+aTex.minFilter = aTex.magFilter = THREE.NearestFilter; aTex.needsUpdate = true;
+const U3 = { uAlphaTab:{ value:aTex }, uBH:{ value:new THREE.Vector3(0,0,-100) }, uImage:{ value:1 }, uPtScale:{ value:1000 } };
+try{
+  r3 = new THREE.WebGLRenderer({ canvas:cv3, alpha:true, antialias:!isConstrainedDevice, powerPreference:'high-performance' });
+  r3.setPixelRatio(DPR); r3.setSize(FW, FH, false); r3.setClearColor(0x000000, 0); r3.autoClear = false;
+  scene3 = new THREE.Scene(); cam3 = new THREE.PerspectiveCamera(36.8699, FW/FH, .5, 3000);
+}catch(e){ r3 = null; }
+const WHITE = new THREE.DataTexture(new Uint8Array([255,255,255,255]),1,1); WHITE.needsUpdate = true;
+const DMAX = 14000, dP = new Float32Array(DMAX*3), dC = new Float32Array(DMAX*3), dS = new Float32Array(DMAX), dA = new Float32Array(DMAX);
+let dgeo = null, debrisLayer=null;
+if(scene3){
+  dgeo = new THREE.BufferGeometry();
+  dgeo.setAttribute('position', new THREE.BufferAttribute(dP,3)); dgeo.setAttribute('aColor', new THREE.BufferAttribute(dC,3));
+  dgeo.setAttribute('aSize', new THREE.BufferAttribute(dS,1)); dgeo.setAttribute('aAlpha', new THREE.BufferAttribute(dA,1));
+  const dm = mkPts(), dpts = new THREE.Points(dgeo,dm); dpts.frustumCulled = false; dpts.renderOrder = 5; scene3.add(dpts);debrisLayer=dpts;
+}
+const CMAX = 280, dummy = new THREE.Object3D(), AX = new THREE.Vector3(1,0,0), RAD = new THREE.Vector3();
+let chunkMesh = null;
+if(scene3){
+  const geo = new THREE.IcosahedronGeometry(.5,1), pa = geo.attributes.position;
+  for(let i=0;i<pa.count;i++){ const x = pa.getX(i), y = pa.getY(i), z = pa.getZ(i), k = .72+.55*h3(x*7+1,y*7+2,z*7+3); pa.setXYZ(i,x*k,y*k,z*k); }
+  geo.computeVertexNormals();
+  geo.setAttribute('aCol', new THREE.InstancedBufferAttribute(new Float32Array(CMAX*3),3));
+  geo.setAttribute('aEm', new THREE.InstancedBufferAttribute(new Float32Array(CMAX),1));
+  geo.setAttribute('aHeat', new THREE.InstancedBufferAttribute(new Float32Array(CMAX),1));
+  const cm = new THREE.ShaderMaterial({ uniforms:Object.assign({ uKey2:{ value:new THREE.Vector3(-.4,.75,.5).normalize() } }, U3), vertexShader:CH_VS, fragmentShader:CH_FS, side:THREE.DoubleSide });
+  chunkMesh = new THREE.InstancedMesh(geo,cm,CMAX); chunkMesh.frustumCulled = false; chunkMesh.count = 0; chunkMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage); scene3.add(chunkMesh);
+}
+function mergeWithMain(o){
+  const Mm = Math.pow(10,state.massLog), m2 = o.M, eta = Mm*m2/((Mm+m2)*(Mm+m2)), E = .048*4*eta*(Mm+m2), mf = Mm+m2-E;
+  const ph = Math.atan2(o.cm.z,o.cm.x);
+  ringdown(0,0,0,ph,1.3); flares.push({ t:0, dur:3.4, k:1, at:null }); jetBoost = Math.min(3.5, jetBoost+1.2);
+  let msg = 'Black-hole merger · '+Mm.toPrecision(3)+' + '+m2.toPrecision(3)+' → '+mf.toPrecision(3)+' M☉ · '+E.toPrecision(2)+' M☉c² radiated as gravitational waves';
+  if(mergeEvolve){
+    state.massLog = Math.log10(mf);
+    if(m2/Mm > .3 && state.spin < .69)state.spin=.69;
+    merged(state.massLog,state.spin);
+    msg += ' · main black hole updated';
+  } else msg += ' · main black hole kept as is (switch "Evolve main BH" to apply the new mass)';
+  toast(msg); o.gone = true;
+}
+
+ if(!r3||!fctx)throw Error('Offscreen object context unavailable');
+ cv3.addEventListener('webglcontextlost',()=>post({failure:'3D context lost'}));
+ function resize(){
+    FX.width=Math.floor(FW*DPR);FX.height=Math.floor(FH*DPR);fctx.setTransform(DPR,0,0,DPR,0,0);
+    r3.setPixelRatio(DPR);r3.setSize(FW,FH,false);cam3.aspect=FW/FH;cam3.updateProjectionMatrix();U3.uPtScale.value=1.5*FH*DPR;
+    staticRings='';
+ }
+ resize();
+ async function loadMap(key,uri){
+    const bytes=Uint8Array.from(atob(uri.split(',')[1]),c=>c.charCodeAt(0));
+    const bitmap=await createImageBitmap(new Blob([bytes],{type:uri.slice(5,uri.indexOf(';'))}),{imageOrientation:'flipY'});
+    const tx=new THREE.Texture(bitmap);tx.flipY=false;tx.wrapS=THREE.RepeatWrapping;tx.needsUpdate=true;
+    if(key==='day'){tx.anisotropy=8;TEXC.earth=tx}else EARTH[key]=tx;
+ }
+ function camera(m){
+   if(FW!==m.w||FH!==m.h||DPR!==m.dpr){FW=m.w;FH=m.h;DPR=FDPR=m.dpr;resize()}
+   Object.assign(state,m.params);
+   simSpeed=m.speed;jetOn=m.jet;mergeEvolve=m.evolve;drag=m.drag;
+   curDist=m.d;curH=m.hgt;TGV.angle=m.rot;
+   cpv.set(Math.cos(m.rot)*curDist,curH,Math.sin(m.rot)*curDist);
+   cF.set(0,0,0).sub(cpv).normalize();cR.set(0,1,0).cross(cF).normalize();cU.copy(cF).cross(cR).normalize();
+ }
+ function queue(){if(!queued&&on){queued=true;self.requestAnimationFrame(frame)}}
+ function reset(){intervals=[];start=last=spent=drawn=0;tag=''}
+ function frame(){
+   queued=false;if(!on)return;
+   const before=performance.now(),dt=prev?Math.min(.05,(before-prev)*.001):0;
+   prev=before;clock+=dt*simSpeed;
+   const ids=objs.map(o=>o.id);
+   if(dt&&simSpeed)stepObjs(dt);
+   if(ids.length!==objs.length)post({gone:ids.filter(id=>!objs.some(o=>o.id===id))});
+   render3D(clock,true);drawFx(clock);
+   const now=performance.now();
+   const group=(objs.map(o=>o.type).join('+')||'empty')+' @ '+simSpeed+'x';
+   if(group!==tag){reset();tag=group;}
+   if(!seen){post({painted:true});seen=true}
+   if(last){intervals.push(now-last);spent+=now-before;drawn++}
+   last=now;if(!start)start=now;
+   if(now-start>=2000&&drawn){
+     intervals.sort((a,b)=>a-b);
+     post({sample:{name:tag,n:objs.length,hz:1000*drawn/(now-start),p95:intervals[Math.floor(drawn*.95)],worst:intervals[drawn-1],cost:spent/drawn,
+       moved:objs.map(o=>o.d.toFixed(1)).join('/'),size:cv3.width+'×'+cv3.height}});
+     start=now;spent=drawn=0;intervals=[];
+   }
+   if(ack&&objs.length&&now-lastReport>210){
+     ack=false;lastReport=now;
+     post({bodies:objs.map(({g3,sim,fx,...o})=>({...o,sim:{...sim,rgb:undefined},fx:fx?{kind:fx.kind,t:fx.t}:null}))});
+   }
+   queue();
+ }
+ function add(o){
+   if(objs.some(x=>x.id===o.id))return;
+   objs.push(o);build3D(o);lastReport=0;
+ }
+ function handle(m){
+    if(m.ack){ack=true;return}
+    if(m.pause){on=false;prev=0;seen=false;reset();return}
+    if(m.sync){
+      camera(m.sync);
+      if(m.init){clock=m.time;for(const o of m.init)add(o);jetT=m.jetT;jetBoost=m.boost;jetFront=m.front;diskShine=m.shine;gws.push(...m.waves);Object.assign(spk,m.sparks);flares=m.flashes.map(f=>({...f,at:objs.find(o=>o.id===f.at)}))}
+      selected=objs.find(o=>o.id===m.sync.selected)||null;
+      on=true;queue();return;
+    }
+    if(m.add){add(m.add);return}
+    const o=objs.find(o=>o.id===m.id);if(!o)return;
+    if(m.op==='remove'){dispose3D(o);objs=objs.filter(x=>x!==o);if(selected===o)selected=null}
+    if(m.op==='edit'){Object.assign(o,m.patch);build3D(o)}
+    if(m.op==='merge')o.age=Math.max(o.age,6.99);
+    if(m.op==='explode'){o.sn=true;initEject(o,'sn')}
+    lastReport=0;
+ }
+ self.onmessage=({data})=>handle(data);
+ Promise.all(Object.entries(EARTH_URIS).map(([k,v])=>loadMap(k,v))).then(()=>post({ready:true})).catch(e=>post({failure:'Planet images: '+e.message}));
+ // ENGINE_FUNCTIONS
+}
+const groundHost=(()=>{
+ let worker,ready=false,active=false,failed=false,visible=false,signature='',layers=[],timer;
+ const history=[];
+ function show(enabled){
+   for(const layer of layers)layer.style.display=enabled?'block':'none';
+   cv3.style.display=FX.style.display=enabled?'none':'';
+ }
+ function fail(reason){
+   if(failed)return;
+   failed=true;clearTimeout(timer);worker?.terminate();worker=null;show(false);
+   layers.forEach(c=>c.remove());layers=[];
+   if(active)for(const o of objs){if(o.fx&&!o.fx.P){const {t,kind}=o.fx;initEject(o,kind);o.fx.t=t}build3D(o)}
+   ready=active=visible=false;staticRings='';tgStats.reset();queueAnimate();
+   console.warn('Testing Ground using inline renderer:',reason);
+ }
+ function sample(s){
+   const label=$('hznRuntime');
+   const line=s.name+' '+s.hz.toFixed(1)+'fps p95 '+Math.round(s.p95)+'ms peak '+Math.round(s.worst)+'ms · '+s.moved+' r_s · disk '+tgStats.disk.toFixed(1)+'fps';
+   if(s.n){history.push(line);if(history.length>10)history.shift()}
+   label.title=(s.n?history:history.concat(line)).join(' | ');
+   label.textContent='TESTING GROUND · '+s.hz.toFixed(1)+' FPS · '+s.n+' OBJECT'+(s.n===1?'':'S')+' · '+s.size;
+ }
+ function receive({data:m}){
+   if(failed)return;
+   if(m.failure){fail(m.failure);return}
+   if(m.ready){clearTimeout(timer);ready=true;queueAnimate();return}
+   if(m.painted&&visible&&mode==='tg'){clearTimeout(timer);show(true)}
+   if(m.sample&&visible&&mode==='tg')sample(m.sample);
+   if(m.toast)toast(m.toast);
+   if(m.evolve){
+      el.sMass.value=m.evolve.mass;el.sMass.dispatchEvent(new Event('input'));
+      el.sSpin.value=m.evolve.spin;el.sSpin.dispatchEvent(new Event('input'));
+   }
+   if(m.gone){
+      if(selected&&m.gone.includes(selected.id))closeObs();
+      objs=objs.filter(o=>!m.gone.includes(o.id));
+   }
+   if(m.bodies){
+      let full=false;
+      for(const b of m.bodies){
+        const o=objs.find(x=>x.id===b.id);if(!o)continue;
+        if(b.type!==o.type){if(selected===o)full=true}
+        else for(const key of ['M','R','T','P'])delete b[key];
+        b.sim.rgb=o.sim.rgb;
+        Object.assign(o,b);
+      }
+      worker.postMessage({ack:true});
+      if(selected&&mode==='tg')renderObs(full);
+   }
+ }
+ function open(){
+   if(worker||failed||!window.Worker||!canvas.transferControlToOffscreen)return;
+   try{
+     const methods=[schwRadiusM,fmtLen,proj,bb,spriteR,glow,analyze,initEject,rvOf,computeSPH,smooth01,simStep,stepObjs,diskProx,addGW,ringdown,emitSpark,gOf,tintOf,brightOf,alphaJS,lensScreen,mkBody,mkPts,ptsFrom,glowPoint,h3,vn3,fbm3,getTex,ringTex,diskTex,deepPoints,dispose3D,build3D,sync3D,fillDebris,fillChunks,render3D,pill,measure,drawEject,drawObjects,drawRings,drawFx
+     ].map(f=>f.toString()).join('\n').replaceAll("document.createElement('canvas')","new OffscreenCanvas(1,1)");
+     const script="import * as THREE from 'https://unpkg.com/three@0.171.0/build/three.module.js';\nself.onmessage=({data})=>("+objectScene.toString().replace('// ENGINE_FUNCTIONS',()=>methods)+")(data);";
+     const src=URL.createObjectURL(new Blob([script],{type:'text/javascript'}));
+     worker=new Worker(src,{type:'module',name:'Testing Ground objects'});URL.revokeObjectURL(src);
+     worker.onmessage=receive;worker.onerror=e=>fail((e.message||'worker load failed')+' at '+e.lineno);
+     const off=[3,4].map(z=>{
+        const c=document.createElement('canvas');
+        c.style.cssText='position:absolute;inset:0;width:100%;height:100%;pointer-events:none;display:none;z-index:'+z+(z===3?';transform:scaleX(-1)':'');
+        FX.after(c);layers.push(c);return c.transferControlToOffscreen();
+     });
+     worker.postMessage({cv3:off[0],FX:off[1],w:FW,h:FH,dpr:DPR,isConstrainedDevice,state:{...state},ATAB,assets:{G,C,MSUN,GEARTH,GM,SIMK,CAPV,DEEP,PLANETS,SHORT,TYPES,PLANET_PAL,BODY_VS,BODY_FS,PTS_VS,PTS_FS,CH_VS,CH_FS,EARTH_URIS
+     }},off);
+     timer=setTimeout(()=>fail('object renderer startup timeout'),20000);
+   }catch(e){fail(e.message)}
+ }
+ function sync(){
+   if(!ready){open();return false}
+   const params={w:FW,h:FH,dpr:DPR,params:{...state},jet:jetOn,evolve:mergeEvolve,speed:simSpeed,rot:TGV.angle,d:curDist,hgt:curH,selected:selected?.id,drag:drag?.active?{active:true,hit:drag.hit}:null};
+   const key=JSON.stringify(params);
+   if(key===signature)return true;
+   signature=key;
+   const m={sync:params};
+   if(!active){
+      Object.assign(m,{init:objs.map(({g3,...o})=>o),time:simTime,jetT,boost:jetBoost,front:jetFront,shine:diskShine,waves:gws,sparks:spk,flashes:flares.map(f=>({...f,at:f.at?.id}))});
+   }
+   try{worker.postMessage(m)}catch(e){fail(e.message);return false}
+   if(!active){objs.forEach(dispose3D);active=true}
+   if(!visible)timer=setTimeout(()=>fail('object frame timeout'),12000);
+   visible=true;return true;
+ }
+ function pause(){
+   if(!visible)return;
+   visible=false;signature='';clearTimeout(timer);worker.postMessage({pause:true});show(false);
+   render3D(simTime,false);fctx.clearRect(0,0,FW,FH);staticRings='';
+ }
+ function send(m){if(active)worker.postMessage(m)}
+ function edit(o){send({id:o.id,op:'edit',patch:{M:o.M,R:o.R,T:o.T,P:o.P}})}
+ return {open,sync,pause,send,edit,get active(){return active}};
+})();
+
 const tgStats={
  disk:0,log:[],reset(){this.start=this.last=this.frames=this.gpu=this.overlay=0;this.gaps=[]},
  frame(begin,split,end){
@@ -3664,7 +3910,7 @@ const tgStats={
 let lastT = 0, obsTick = 0, simTime = 0;
 let perfFrames = 0, perfLast = 0, lastScaleChange = 0;
 let animationQueued = false, hadFx=false, inView=true;
-new IntersectionObserver(([e])=>{inView=e.isIntersecting;cachedLab.reset();if(inView)queueAnimate()}).observe(canvas);
+new IntersectionObserver(([e])=>{inView=e.isIntersecting;cachedLab.reset();if(inView)queueAnimate();else groundHost.pause()}).observe(canvas);
 function queueAnimate(){ if(animationQueued) return; animationQueued=true; requestAnimationFrame(() => { animationQueued=false; animate(); }); }
 function animate(){
   const t = clock.getElapsedTime();
@@ -3698,12 +3944,14 @@ function animate(){
   uniforms.uMaxDt.value = camR > 40 ? Math.min(1.6, 0.28 + (camR-40)*0.02) : 0.28;
   uniforms.uTidal.value = (state.tidal && !tg && camR < 70) ? 1 : 0;
 
-  if(tg){
+  const threaded=tg&&groundHost.sync();
+  if(tg&&!threaded){
     if(simSpeed)stepObjs(dt);
     obsTick += dt; if(obsTick > .2){ obsTick = 0; if(selected) renderObs(false); }
   }
   if(cachedLab.schedule(simTime,angle,tg)){
     if(tg){
+      if(threaded){queueAnimate();return}
       const tick=performance.now();
       render3D(simTime,true);const split=performance.now();drawFx(simTime);hadFx=true;
       tgStats.frame(tick,split,performance.now());queueAnimate();
@@ -3713,8 +3961,7 @@ function animate(){
   if(uniforms.uTidal.value)updateTrail(simTime);
   renderFrame();
   window.__hznFrame = true;
-  render3D(simTime, tg);
-  if(tg || hadFx) drawFx(simTime); hadFx=tg;
+  if(!threaded){render3D(simTime,tg);if(tg || hadFx)drawFx(simTime);hadFx=tg;}
   const now = performance.now();
   if(perfFrames>=3 && now - perfLast > 1250){
     const fps = perfFrames / Math.max(.001, (now-perfLast)/1000);
@@ -3727,7 +3974,7 @@ function animate(){
       adaptiveScale=desired;
       buildTargets(); lastScaleChange=now;
     }
-    const status = $('hznRuntime'); if(status) status.textContent = `GPU LIVE · ${Math.round(fps)} FPS · ${Math.round(DPR*100)/100}× DPR · ${uniforms.uFast.value?"ECO · ":""}${rtScene.width}×${rtScene.height} RAYS · ${Math.round(uniforms.uSteps.value)} RAY STEPS · ${computeConnected?'REMOTE CONNECTED':'REMOTE OFFLINE'}`;
+    const status = $('hznRuntime'); if(status&&!threaded) status.textContent = `GPU LIVE · ${Math.round(fps)} FPS · ${Math.round(DPR*100)/100}× DPR · ${uniforms.uFast.value?"ECO · ":""}${rtScene.width}×${rtScene.height} RAYS · ${Math.round(uniforms.uSteps.value)} RAY STEPS · ${computeConnected?'REMOTE CONNECTED':'REMOTE OFFLINE'}`;
     perfFrames=0; perfLast=now;
   }
   queueAnimate();
@@ -3748,6 +3995,7 @@ window.addEventListener('resize', () => {
 
 /* GPU lifecycle: recover cleanly from browser tab switches and WebGL context loss. */
 canvas.addEventListener('webglcontextlost', (e) => {
+  groundHost.pause();
   e.preventDefault();
   const status = $('hznRuntime'); if(status) status.textContent = 'GPU CONTEXT LOST · WAITING FOR RESTORE';
 });
@@ -3761,6 +4009,7 @@ canvas.addEventListener('webglcontextrestored', () => {
   }
 });
 document.addEventListener('visibilitychange', () => {
+  if(document.hidden)groundHost.pause();
   tgStats.reset();cachedLab.reset();lastT = clock.getElapsedTime(); perfLast = performance.now(); perfFrames = 0;
   if(!document.hidden) queueAnimate();
 });
