@@ -1268,7 +1268,9 @@ function zoomBy(f){
     state.obsDistance = Math.max(6, Math.min(55, state.obsDistance*f));
     el.sDist.value = state.obsDistance.toFixed(1);
     syncLabel(el.vDist, state.obsDistance.toFixed(1)+' r_s');
-    scheduleUpdate();
+    cachedLab.input();
+    const statValue=el.stats.lastElementChild?.lastElementChild;
+    if(statValue)statValue.textContent=timeDilationAt(state.obsDistance).toFixed(3)+'×';
   }
 }
 canvas.addEventListener('wheel', (e) => { e.preventDefault(); const pixels=e.deltaY*(e.deltaMode===1?16:e.deltaMode===2?innerHeight:1);zoomBy(Math.exp(Math.max(-.48,Math.min(.48,pixels*.0009)))); }, { passive:false });
@@ -1293,7 +1295,7 @@ function scheduleUpdate(){
   cachedLab.input();
   if(updatePending) return;
   updatePending = true;
-  requestAnimationFrame(() => { pushUniforms(); updateStats(); updatePending = false; });
+  requestAnimationFrame(() => { pushUniforms(); updateStats(); updatePending = false;queueAnimate(); });
 }
 function syncLabel(node, text){ node.textContent = text; }
 function currentIscoRs(){ return iscoOverM(state.spin, state.spin >= 0)/2; }
@@ -1397,6 +1399,7 @@ computeUI.kerr.addEventListener('click',async()=>{
   computeUI.kerr.disabled=true;computeStatus('KERR GEODESIC SOLVER · computing ray map…');
   try{
     const h=320,w=Math.max(128,Math.min(1024,Math.round(h*window.innerWidth/Math.max(1,window.innerHeight))));
+    if(mode==="lab")cpv.set(state.obsDistance,dragHeight,0);
     const obsR=Math.max(1e-6,cpv.length()),inclination=Math.acos(Math.max(-1,Math.min(1,cpv.y/obsR)))*180/Math.PI;
     const r=await solverRequest('/v1/kerr/raytrace',{schema:'xhorizon.kerr-raymap.request.v1',mass_solar:M,spin_a_star:state.spin,observer_distance_rs:obsR,observer_inclination_deg:inclination,fov_scale:state.fov/1.5,width:w,height:h,disk_inner_rs:state.diskInner,disk_outer_rs:state.diskOuter,include_disk:true,coordinate_system:'boyer-lindquist',geodesic_type:'null'});
     if(r.schema!=='xhorizon.kerr-raymap.v1'||r.width!==w||r.height!==h||typeof r.rgba_base64!=='string')throw new Error('Invalid Kerr ray-map response schema.');
@@ -1405,7 +1408,7 @@ computeUI.kerr.addEventListener('click',async()=>{
     if(remoteKerrTexture)remoteKerrTexture.dispose();
     remoteKerrTexture=new THREE.DataTexture(bytes,w,h,THREE.RGBAFormat,THREE.UnsignedByteType);
     remoteKerrTexture.minFilter=THREE.LinearFilter;remoteKerrTexture.magFilter=THREE.LinearFilter;remoteKerrTexture.generateMipmaps=false;remoteKerrTexture.colorSpace=THREE.SRGBColorSpace;remoteKerrTexture.needsUpdate=true;
-    uniforms.uRemoteKerrMap.value=remoteKerrTexture;uniforms.uRemoteKerrActive.value=1;
+    uniforms.uRemoteKerrMap.value=remoteKerrTexture;uniforms.uRemoteKerrActive.value=1;queueAnimate();
     computeStatus('REMOTE KERR GEODESIC MAP ACTIVE · '+(r.solver||'solver build unspecified')+' · '+w+'×'+h+' · move camera/parameters to return to interactive local view');
     computeUI.result.textContent='Kerr map provenance: '+JSON.stringify(r.provenance||{warning:'No provenance supplied'})+' · Coordinates: '+(r.coordinate_system||'not declared')+'.';
   }catch(e){computeStatus('KERR SOLVER FAILED · local visual approximation remains active · '+e.message);}
@@ -2736,7 +2739,7 @@ function setMode(m){
   const t = clock.getElapsedTime(), auto = reducedMotion ? 0 : t*0.03;
   if(m==='tg'){ TGV.angle = auto + dragAngle; if(innerWidth<=860) openPanel(false); hint.textContent = innerWidth<=640 ? 'Drag objects up onto the field · tap one to analyse' : 'Drag an object onto the field · tap an object to analyse · scroll to zoom'; }
   else { dragAngle = TGV.angle - auto; closeObs(); EDIT.classList.remove('is-open'); hint.textContent = 'Drag to orbit · Scroll to zoom'; drag = null; GHOST.style.display = 'none'; }
-  mode = m; root.classList.toggle('is-tg', m==='tg'); tgBtn.classList.toggle('is-on', m==='tg');
+  mode = m;queueAnimate(); root.classList.toggle('is-tg', m==='tg'); tgBtn.classList.toggle('is-on', m==='tg');
   $('hznTGlbl').textContent = m==='tg' ? 'Back to lab' : 'Testing ground';
 }
 tgBtn.addEventListener('click', () => setMode(mode==='tg' ? 'lab' : 'tg'));
@@ -2994,7 +2997,7 @@ function tick(){
     if(!first)first=now;
     if(now-first>2000){
       times.sort((a,b)=>a-b);
-      self.postMessage({fps:times.length*1000/(now-first),p95:times[Math.floor(times.length*.95)],peak,motionPeak,rev:revision,d:distance,hgt:height,rot:rotation,spin:view.s.spin});
+      self.postMessage({clock:time,fps:times.length*1000/(now-first),p95:times[Math.floor(times.length*.95)],peak,motionPeak,rev:revision,d:distance,hgt:height,rot:rotation,spin:view.s.spin});
       first=now;times=[];peak=motionPeak=0;
     }
     queue();
@@ -3022,7 +3025,7 @@ const smooth=x=>x<0?0:x>1?1:x*x*(3-2*x);
 const U=Uint32Array,F=Float32Array,B=Uint8Array;
 const color=(r,g,b)=>0xff000000|r|(g<<8)|(b<<16);
 let seed=501;function rand(){seed=(Math.imul(1664525,seed)+1013904223)>>>0;return seed/4294967296}
-let sky,grain;const tone=new B(65536),white=new U(256);
+let sky,grain;const tone=new B(65536),white=new U(512);
 for(let i=0;i<tone.length;i++)tone[i]=Math.round(255*(1-exp(-1.55*i/1024))**.95);
 for(let i=0;i<256;i++)white[i]=color(i*.90,i*.94,i);
 function maps(){
@@ -3034,7 +3037,7 @@ function maps(){
     sky[at]=lum;
     if(halo>1)for(const d of [-1,1,-4096,4096])sky[at+d]=max(sky[at+d],halo);
   }
-  const wave=new F(grain.length);
+  sky.fill(0,0,4096);const wave=new F(grain.length);
   for(let f=0;f<6;f++){
     const nx=16<<f,ny=32<<f,z=new F(nx*ny);for(let i=0;i<z.length;i++)z[i]=rand();
     for(let r=0;r<512;r++){
@@ -3051,6 +3054,7 @@ function maps(){
   }
 }
 
+white.fill(white[255],256);
 let W,H,Y=0,N,scale,dx,dy,maxSlope,params;
 let paths=new F(1536*193*4),projection;
 let cols, rows, pitch, shadow,mesh,blurX,halo,pixels,spans,slices;
@@ -3199,7 +3203,7 @@ function skyPass(out,phase){
    }
  }
 }
-const corners=new F(32);
+const corners=new Float64Array(32);
 function diskPass(out,time,phase){
  const q=mesh,p=corners,rings=params.s.rings;
  for(let slot=0;slot<used;slot++){
@@ -3245,12 +3249,64 @@ function diskPass(out,time,phase){
 }
 function render(t,a){
  const off=(a*4096/TAU+409600)|0,stars=params.s.stars;
- for(let i=0;i<N;i++){
-   const p=projection[i],lum=p>>>24;
-   pixels[i]=white[min(255,lum+(lum&&stars?sky[(p&8384512)|((p+off)&4095)]:0))];
+ if(!stars){for(let i=0;i<N;i++)pixels[i]=white[projection[i]>>>24]}
+ else for(let i=0;i<N;i++){
+   const p=projection[i];
+   pixels[i]=white[(p>>>24)+sky[(p&8384512)|((p+off)&4095)]];
  }
  diskPass(pixels,t,a*2048/TAU+204800);
  updateTrail(t);tide(pixels,a,trail);
+}
+// A broad tidal image can cover many of the same pixels on adjacent rays.
+// Sample its smooth intensity field in polar coordinates, then composite once.
+const beam=new F(1536);
+let radial,theta,lightmap,lightW=0,lightH=0;
+function broad(out,s,ax,ay,dir,st,dist,fr,across,glow){
+ let first=1536,last=-1;
+ beam.fill(0);
+ for(let k=0;k<1536;k++){
+   const rr=radius(k*4,dir);
+   if(!rr||abs(rr-dist)>3*fr)continue;
+   const amp=exp(-((rr-dist)**2)/(fr*fr))*1.38/sqrt(st)*1024;
+   if(amp*s[4]<.9)continue;
+   beam[k]=amp;if(k<first)first=k;last=k;
+ }
+ if(first>last)return;
+ const size=cols*rows;
+ if(W!==lightW||H!==lightH){
+   lightW=W;lightH=H;
+   radial=new F(size);theta=new F(size);lightmap=new F(size);
+   for(let y=0,i=0;y<rows;y++)for(let x=0;x<cols;x++,i++){
+     const a=x*tile+.5-W/2,b=H/2-y*tile-.5;
+     radial[i]=sqrt(a*a+b*b)/pitch-.5;theta[i]=atan2(b,a);
+   }
+ }
+ const angle=atan2(ay,ax),fac=512*st*across*across/(.26*.26);
+ lightmap.fill(0);
+ for(let i=0;i<size;i++){
+    const r=radial[i];if(r<first-1||r>last+1||r<0||r>=1535)continue;
+    let a=theta[i]-angle;if(a>PI)a-=TAU;else if(a<-PI)a+=TAU;
+    const q=a*a*fac;if(q>=4096)continue;
+    const k=r|0,b=beam[k]+(beam[k+1]-beam[k])*(r-k);
+    lightmap[i]=b*(gaussian[q|0]+glow*haze[q|0]);
+ }
+ const m=lightmap;
+ for(let row=0;row<rows-1;row++)for(let x=0;x<cols-1;x++){
+    const i=row*cols+x,j=i+cols;
+    if(m[i]+m[i+1]+m[j]+m[j+1]<.15)continue;
+    const xmax=min(W,(x+1)*tile),ymax=min(H,(row+1)*tile);
+    for(let y=row*tile;y<ymax;y++){
+      const v=(y-row*tile)/tile;
+      let val=m[i]+(m[j]-m[i])*v;
+      const dv=(m[i+1]+(m[j+1]-m[i+1])*v-val)/tile;
+      const lo=spans[y*2],hi=spans[y*2+1];
+      for(let px=x*tile;px<xmax;px++,val+=dv){
+        if((px>=lo&&px<hi)||val<.1)continue;
+        const p=y*W+px,old=out[p];
+        out[p]=color(max(old&255,tone[val*s[4]|0]),max((old>>>8)&255,tone[val*s[5]|0]),max((old>>>16)&255,tone[val*s[6]|0]));
+      }
+    }
+ }
 }
 const gaussian=new F(4096),haze=new F(4096);
 for(let a=0;a<4096;a++){gaussian[a]=exp(-a/512);haze[a]=.28*exp(-.28*a/512)}
@@ -3264,6 +3320,9 @@ function tide(out,angle,trail){
    const dist=Math.hypot(dot,across),phi=atan2(across,dot),st=s[3],fr=.26*st;
    for(let sign=1;sign>=-1;sign-=2){
      const dir=sign===1?phi:TAU-phi,ax=sign*z/across,ay=sign*up/across;
+     if(fr>1.0 && shadow*.26/(sqrt(st)*across)>tile*1.25){
+       broad(out,s,ax,ay,dir,st,dist,fr,across,glow);continue;
+     }
      for(let k=0;k<1536;k++){
        const rad=(k+.5)*step;if(rad<shadow-.5)continue;
        const r=radius(4*k,dir);
@@ -3307,19 +3366,19 @@ function updateTrail(t){
 
 let surface,ctx,image,view,busy=false,meshWorker,sent=null,saved=null,currentKey='',stageTime=0;
 let on=false,scheduled=false,previous=0,rotation=0,angular=0,time=0,shown=0,first=0,painted=false;
-let times=[],peak=0,motionPeak=0,revision=0,movedAt=0,wait=0,delay=0,config=0,version=-1;
+let times=[],peak=0,motionPeak=0,revision=0,movedAt=0,delay=0,config=0,version=-1;
 function giveBack(m){
  const list=[m.mesh,m.paths,m.spans,m.slices,m.projection].map(t=>t.buffer);
  return list;
 }
 function geometry(m){
  params=m.v;
- if(!paths.length)paths=new F(1536*193*4);
  const {w,h,d,hgt,fov}=params,dist=Math.hypot(d,hgt);
  if(m.buffers){
    const b=m.buffers;
    mesh=b.mesh;paths=b.paths;spans=b.spans;slices=b.slices;projection=b.projection;
  }
+ if(!paths.length)paths=new F(1536*193*4);
  if(W!==w||H!==h||mesh.length!==(Math.ceil(w/tile)+1)*(Math.ceil(h/tile)+1)*stride||projection.length!==w*h)layout(w,h);
  dx=d/dist;dy=hgt/dist;scale=H*1.5/fov;maxSlope=pitch*1536/scale;
  rays(dist);build();skyPass(projection,0);
@@ -3330,7 +3389,7 @@ function move(a,b,k){const q=a+(b-a)*k;return abs(q-b)<.002?b:q}
 function project(now){
  if(!view||!on||busy)return;
  if(version===config&&sent.d===view.d&&sent.hgt===view.hgt)return;
- const dt=stageTime?min(.080,(now-stageTime)*.001):.033,k=1-exp(-22*dt);
+ const dt=stageTime&&now-stageTime<120?min(.072,(now-stageTime)*.001):.030,k=1-exp(-22*dt);
  const d=sent?move(sent.d,view.d,k):view.d,hgt=sent?move(sent.hgt,view.hgt,k):view.hgt;
  version=config;sent={...view,d,hgt};busy=true;stageTime=now;
  meshWorker.postMessage({v:sent,buffers:saved},saved?giveBack(saved):[]);saved=null;
@@ -3339,7 +3398,6 @@ function receive({data:m}){
  busy=false;
  if(params)saved={mesh,paths,spans,slices,projection};
  params=m.v;
- if(!paths.length)paths=new F(1536*193*4);
  if(params.w!==W||params.h!==H){
    W=params.w;H=params.h;N=W*H;
    surface.width=W;surface.height=H;
@@ -3348,7 +3406,7 @@ function receive({data:m}){
  }
  ({mesh,paths,spans,slices,projection,used,shadow,dx,dy}=m);
  if(!on)return;
- const now=performance.now();delay=max(delay,now-stageTime);
+ const now=performance.now();if(painted)delay=max(delay,now-stageTime);
  project(now);queue();
 }
 function queue(){if(on&&!scheduled&&params){scheduled=true;self.requestAnimationFrame(frame)}}
@@ -3366,7 +3424,7 @@ function frame(){
  if(!first)first=end;
  if(end-first>=2000){
    times.sort((a,b)=>a-b);
-   self.postMessage({fps:times.length*1000/(end-first),p95:times[floor(.95*times.length)],peak,motionPeak,rev:revision,d:params.d,hgt:params.hgt,rot:rotation,spin:0,delay});
+   self.postMessage({clock:time,fps:times.length*1000/(end-first),p95:times[floor(.95*times.length)],peak,motionPeak,rev:revision,d:params.d,hgt:params.hgt,rot:rotation,spin:0,delay});
    times=[];peak=motionPeak=delay=0;first=end;
  }
  queue();
@@ -3425,6 +3483,7 @@ const cachedLab=(()=>{
       if(source!==worker)return;
       if(data.failure){abort({message:data.failure});return;}
       if(!active||broken||document.hidden||!inView)return;
+      if(Number.isFinite(data.clock))simTime=data.clock;
       if(data.painted){
         stage.style.display='block';canvas.style.opacity='0';window.__hznFrame=true;
         $('hznRuntime').textContent=(soft?'LIVE · ORBIT · ':'GPU LIVE · ORBIT · ')+canvas.width+'×'+canvas.height;return;
@@ -3432,7 +3491,7 @@ const cachedLab=(()=>{
       const status=$('hznRuntime');
       if(status&&data.fps){
         history.push(data.fps.toFixed(1)+'fps p95 '+Math.round(data.p95)+'ms max '+Math.round(data.peak)+'ms move '+Math.round(data.motionPeak)+'ms · r '+data.d.toFixed(1)+' h '+data.hgt.toFixed(1)+' angle '+data.rot.toFixed(2)+' spin '+data.spin+' #'+data.rev+(data.delay?' lens '+Math.round(data.delay)+'ms':''));
-        if(!soft&&!data.spin&&data.fps<28)preferCPU=true;
+        if(!soft&&!data.spin&&data.fps<28){preferCPU=true;queueAnimate();}
         if(history.length>8)history.shift();
         status.title=history.join(' | ');
         status.textContent=(soft?'LIVE · ':'GPU LIVE · ')+data.fps.toFixed(1)+' FPS · '+canvas.width+'×'+canvas.height+' · '+state.steps+' RAY STEPS · '+(computeConnected?'REMOTE CONNECTED':'REMOTE OFFLINE');
@@ -3457,7 +3516,7 @@ const cachedLab=(()=>{
     }catch(err){abort(err);return false;}
   }
   return {schedule,reset(){if(active)hide()},input(){
-    if(active&&!document.hidden&&inView&&mode==='lab')schedule(simTime,dragAngle+lastAngle,false);
+    if(active&&!document.hidden&&inView&&mode==='lab')schedule(simTime,dragAngle+(reducedMotion?0:clock.getElapsedTime()*.03),false);
   }};
 })();
 
@@ -3501,11 +3560,11 @@ function animate(){
     stepObjs(dt);
     obsTick += dt; if(obsTick > .2){ obsTick = 0; if(selected) renderObs(false); }
   }
-  if(uniforms.uTidal.value)updateTrail(simTime);
   if(cachedLab.schedule(simTime,angle,tg)){
     if(hadFx){render3D(simTime,false);drawFx(simTime);hadFx=false;}
-    queueAnimate();return;
+    return;
   }
+  if(uniforms.uTidal.value)updateTrail(simTime);
   renderFrame();
   window.__hznFrame = true;
   render3D(simTime, tg);
@@ -3536,7 +3595,7 @@ window.addEventListener('resize', () => {
   renderer.setPixelRatio(DPR);
   renderer.setSize(window.innerWidth, window.innerHeight);
   uniforms.iResolution.value.set(window.innerWidth, window.innerHeight);
-  sizeFx(); resize3D();
+  sizeFx(); resize3D();queueAnimate();
   clearTimeout(resizeTimer);
   resizeTimer = setTimeout(buildTargets, 150);
 });
