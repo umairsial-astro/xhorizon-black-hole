@@ -3011,9 +3011,398 @@ self.onmessage=({data:m})=>{
   }catch(err){on=false;self.postMessage({failure:err.message})}
 };
 }
+// This renderer uses a reusable mesh in ray space, never a scaled screen image.
+// Project sky and both disk crossings to native pixel centres, keeping the
+// 1536-column deflection function and a sharp analytic shadow boundary.
+function softLens(){
+
+'use strict';
+const TAU=2*Math.PI, PI=Math.PI, {sqrt,cos,sin,atan2,exp,log,min,max,abs,floor}=Math;
+const smooth=x=>x<0?0:x>1?1:x*x*(3-2*x);
+const U=Uint32Array,F=Float32Array,B=Uint8Array;
+const color=(r,g,b)=>0xff000000|r|(g<<8)|(b<<16);
+let seed=501;function rand(){seed=(Math.imul(1664525,seed)+1013904223)>>>0;return seed/4294967296}
+let sky,grain;const tone=new B(65536),white=new U(256);
+for(let i=0;i<tone.length;i++)tone[i]=Math.round(255*(1-exp(-1.55*i/1024))**.95);
+for(let i=0;i<256;i++)white[i]=color(i*.90,i*.94,i);
+function maps(){
+  // Direction atlas: each row is a circle of constant declination.
+  sky=new B(4096*2048);grain=new B(2048*512);
+  for(let i=0;i<53000;i++){
+    const x=rand()*4096|0,y=rand()*2046+1|0,at=x+4096*y;
+    const power=rand()**5,lum=6+power*248,halo=lum*power*.4|0;
+    sky[at]=lum;
+    if(halo>1)for(const d of [-1,1,-4096,4096])sky[at+d]=max(sky[at+d],halo);
+  }
+  const wave=new F(grain.length);
+  for(let f=0;f<6;f++){
+    const nx=16<<f,ny=32<<f,z=new F(nx*ny);for(let i=0;i<z.length;i++)z[i]=rand();
+    for(let r=0;r<512;r++){
+      const v=r*ny/512,i=(v|0)*nx,j=(i+nx)%z.length,t=smooth(v%1);
+      for(let x=0;x<2048;x++){
+        const a=x*nx/2048,b=a|0,c=(b+1)%nx,u=smooth(a-b);
+        wave[r*2048+x]+=((z[i+b]*(1-u)+z[i+c]*u)*(1-t)+(z[j+b]*(1-u)+z[j+c]*u)*t)*(.5/(1<<f));
+      }
+    }
+  }
+  for(let i=0;i<wave.length;i++){
+    const n=wave[i],n2=wave[(2*i+78131)&1048575];
+    grain[i]=min(255,112*(.45+1.15*n*n2+.5*smooth((n-.55)/.4)));
+  }
+}
+
+let W,H,Y=0,N,scale,dx,dy,maxSlope,params;
+let paths=new F(1536*193*4),projection;
+let cols, rows, pitch, shadow,mesh,blurX,halo,pixels,spans,slices;
+const tile=7, stride=20;
+function radius(k,a){
+  if(a>=TAU||a>paths[k+3])return 0;
+  let f=a*191/TAU,j=k+6144*((f|0)+1),p=paths[j],q=paths[j+6144]||p;
+  return p>0?1/(p+(q-p)*(f%1)):0;
+}
+function rays(dist){
+  const limit=params.s.steps,outer=max(18,params.s.diskOuter+1),hor=params.horizon,
+        bound=max(60,dist+6),cap=min(1.6,max(.28,.28+(dist-40)*.02));
+  const delta=TAU/191;
+  let dead=0;
+  for(let i=0;i<1536;i++){
+
+    const slope=(i+.5)*maxSlope/1536;
+    let x=dist,y=0,vx=-1/Math.sqrt(1+slope*slope),vy=-vx*slope,r=dist,angle=0,nearest=r,j=1;
+    const h2=(dist*vy)**2,ix=i*4,step=4*1536;
+    paths[ix+step]=1/dist;
+    for(let k=0;k<limit;k++){
+      if(r<hor||r>bound||(r>outer&&x*vx+y*vy>0))break;
+      const dt=Math.min(Math.max(.012,.16*(r-.6)),Math.max(cap,.085*r));
+      const a=-1.5*h2/(r*r*r*r*r);
+      let mx=vx+.5*dt*a*x,my=vy+.5*dt*a*y;
+      const half=.5*dt/Math.sqrt(mx*mx+my*my);
+      mx=x+mx*half;my=y+my*half;
+      const r2=mx*mx+my*my,acc=-1.5*h2*dt/(r2*r2*Math.sqrt(r2));
+      vx+=acc*mx;vy+=acc*my;
+      const iv=1/Math.sqrt(vx*vx+vy*vy);vx*=iv;vy*=iv;
+      const nextAngle=angle+Math.atan2(dt*(x*vy-y*vx),r*r+dt*(x*vx+y*vy));
+      x+=vx*dt;y+=vy*dt;
+      const nr=Math.sqrt(x*x+y*y);
+      while(j<=191&&j*delta<=nextAngle){
+        const t=(j*delta-angle)/(nextAngle-angle);
+        paths[ix+(j+1)*step]=(1-t)/r+t/nr;j++;
+      }
+      angle=nextAngle;r=nr;nearest=Math.min(nearest,r);
+    }
+    paths[ix]=vx;paths[ix+1]=vy;paths[ix+2]=nearest;paths[ix+3]=r<hor?-angle:angle;
+
+    if(r<hor)dead=i+1;
+    if(j<192)paths[ix+(j+1)*step]=0;
+  }
+  shadow=dead*pitch;
+}
+function layout(w,h){
+ W=w;H=h;N=w*h;pitch=sqrt(w*w+h*h)/3072;
+ cols=Math.ceil(w/tile)+1;rows=Math.ceil(h/tile)+1;
+ projection=new U(N);mesh=new F(cols*rows*stride);blurX=new F(cols*rows);halo=new F(cols*rows);
+ spans=new Int32Array(h*2);
+ slices=new Int32Array((cols-1)*(rows-1)*2);
+}
+function node(i,sx,sy){
+ const s=params.s, rr=sqrt(sx*sx+sy*sy)||1e-9;
+ const z=min(1534.999999,max(0,rr/pitch-.5)),c=z|0,k=c*4,f=z-c;
+ if(paths[k+3]<0){mesh[i+3]=-1;return}
+ const tx=-dy*sy/rr,ty=dx*sy/rr,tz=sx/rr;
+ const ax=paths[k]+(paths[k+4]-paths[k])*f,ay=paths[k+1]+(paths[k+5]-paths[k+1])*f;
+ const vx=ax*dx+ay*tx,vy=ax*dy+ay*ty,vz=ay*tz;
+ mesh[i]=atan2(vz,vx)*4096/TAU+4096;
+ mesh[i+1]=1023.5+Math.asin(max(-1,min(1,vy)))*2047/PI;
+ const band=exp(-26*(.25*vx+.92*vy+.3*vz)**2);
+ const hit=(atan2(-dy,ty)+PI)%PI;
+ let tr=1,light=0;
+ for(let n=0;n<2;n++){
+   const a=hit+n*PI,r0=radius(k,a),r1=radius(k+4,a);
+   const rd=r0&&r1?r0+(r1-r0)*f:r0||r1;
+   const j=i+4+n*8;
+   if(rd<=s.diskInner-.3||rd>=s.diskOuter+.8||!rd)continue;
+   const sn=sin(a),px=dx*cos(a)+tx*sn,pz=tz*sn,phi=atan2(pz,px);
+   const speed=min(.6,sqrt(.5/rd)),beta=speed*pz*params.d/sqrt((params.d-rd*px)**2+params.hgt*params.hgt+(rd*pz)**2+1e-12);
+   const gf=(s.doppler?sqrt(1-speed*speed)/(1-beta):1)*(s.redshift?sqrt(max(.0005,1-1/rd)):1);
+   const ratio=min(.9999,s.diskInner/rd),flux=min(1.6,ratio**3*(1-sqrt(ratio))/.05665);
+   const temp=max(10,params.kelvin*sqrt(sqrt(flux))*.01);
+   const dens=min(.97,s.diskDensity*smooth((rd-s.diskInner)/.15)*smooth((s.diskOuter-rd)/.6));
+   const power=flux*min(4,max(.05,gf*gf*gf))*s.diskBrightness*dens*tr*1024/112;
+   mesh[j]=phi*2048/TAU+2048;mesh[j+1]=log(rd)*132;mesh[j+2]=1.4*s.swirl*2048/(TAU*sqrt(rd));
+   mesh[j+3]=power;mesh[j+4]=power*max(0,min(1,(99.4708*log(temp)-161.1196)/255));
+   mesh[j+5]=temp<=19?0:power*max(0,min(1,(138.5177*log(temp-10)-305.0448)/255));
+   mesh[j+6]=rd;mesh[j+7]=tr;
+   tr*=1-.9*dens;light+=max(0,power*.09-.35);
+ }
+ const glow=smooth((1.5-paths[k+2])/.48);
+ mesh[i+2]=(1+band*(6+3*sin(11*vx+vy*4))+230*glow*glow)*tr;
+ mesh[i+3]=light;
+}
+function build(){
+ const size=cols*rows, q=mesh;
+ mesh.fill(0);
+ for(let y=0,i=0;y<rows;y++)for(let x=0;x<cols;x++,i+=stride)
+   node(i,x*tile+.5-W*.5,H*.5-(y*tile+.5));
+ for(let y=0;y<H;y++){
+   const v=H/2-y-.5,a=sqrt(max(0,shadow*shadow-v*v));
+   spans[2*y]=Math.round(W*.5-a);spans[2*y+1]=Math.round(W*.5+a);
+ }
+ for(let i=0;i<size;i++)halo[i]=max(0,q[i*stride+3])*44;
+ if(params.s.bloom&&params.s.bloomStrength>0){
+   for(let t=0;t<3;t++){
+     for(let i=1;i<size-1;i++)blurX[i]=(halo[i-1]+halo[i]*2+halo[i+1])*.25;
+     for(let i=cols;i<size-cols;i++)halo[i]=(blurX[i-cols]+blurX[i]*2+blurX[i+cols])*.25;
+   }
+   for(let i=0;i<size;i++)q[i*stride+2]+=params.s.bloomStrength*halo[i];
+ }
+ // Emit short horizontal spans only for tiles that intersect each disk image.
+ used=0;
+ for(let y=0;y<rows-1;y++)for(let x=0;x<cols-1;x++){
+   const i=(y*cols+x)*stride,j=i+stride,l=i+cols*stride,h=l+stride;
+   for(let d=4;d<20;d+=8){
+     if(q[i+d+3]+q[j+d+3]+q[l+d+3]+q[h+d+3]>0||params.s.rings&&(q[i+d+6]||q[j+d+6]||q[l+d+6]||q[h+d+6]))
+       slices[used++]=i+d;
+   }
+ }
+}
+let used=0;
+function skyPass(out,phase){
+ const q=mesh,stars=params.s.stars;
+ for(let y=0;y<H;y++){
+   const row=y/tile|0,v=(y-row*tile)/tile;
+   const stop=spans[y*2],start=spans[y*2+1],base=y*W;
+   out.fill(0,base+stop,base+start);
+   for(let side=0;side<2;side++){
+     const edge=side?W:stop;
+     let x=side?start:0;
+     if(x>=edge)continue;
+     let block=x/tile|0,i=(row*cols+block)*stride;
+     for(;x<edge;i+=stride,block++){
+       let j=i+stride,l=i+cols*stride,h=l+stride;
+       const end=min(edge,(block+1)*tile);
+       let a=i;
+       if(q[i+3]<0||q[j+3]<0||q[l+3]<0||q[h+3]<0){
+         if(q[a+3]<0)a=q[j+3]>=0?j:q[l+3]>=0?l:h;
+         if(q[j+3]<0)j=a;if(q[l+3]<0)l=a;if(q[h+3]<0)h=j;
+       }
+       const u0=q[a]+(q[l]-q[a]-4096*Math.round((q[l]-q[a])/4096))*v;
+       const u1=q[j]+(q[h]-q[j]-4096*Math.round((q[h]-q[j])/4096))*v;
+       let du=u1-u0;du=(du-4096*Math.round(du/4096))/tile;
+       const b=q[a+1]+(q[l+1]-q[a+1])*v,db=(q[j+1]+(q[h+1]-q[j+1])*v-b)/tile;
+       const c=q[a+2]+(q[l+2]-q[a+2])*v,dc=(q[j+2]+(q[h+2]-q[j+2])*v-c)/tile;
+       const off=x-block*tile;
+       let u=u0+phase+du*off,t=b+db*off,m=c+dc*off;
+       for(;x<end;x++,u+=du,t+=db,m+=dc){
+          out[base+x]=(min(255,max(1,m|0))<<24)|((t|0)<<12)|(u&4095);
+       }
+     }
+   }
+ }
+}
+const corners=new F(32);
+function diskPass(out,time,phase){
+ const q=mesh,p=corners,rings=params.s.rings;
+ for(let slot=0;slot<used;slot++){
+    const i=slices[slot],k=i/stride|0,tx=k%cols*tile,ty=(k/cols|0)*tile;
+    let first=-1;
+    for(let v=0;v<4;v++){
+      const src=i+(v&1)*stride+(v>>1)*cols*stride,a=v*8;
+      if(q[src+6]){
+        p[a]=q[src];p[a+5]=q[src+2];p[a+1]=q[src+1];p[a+6]=q[src+6];
+        if(first<0)first=a;
+      }else p[a+6]=0;
+      p[a+2]=q[src+3];p[a+3]=q[src+4];p[a+4]=q[src+5];
+    }
+    for(let v=0;v<32;v+=8){
+      if(!p[v+6]){p[v]=p[first];p[v+5]=p[first+5];p[v+1]=p[first+1];p[v+6]=p[first+6]}
+      else p[v]-=2048*Math.round((p[v]-p[first])/2048);
+    }
+    for(let v=0;v<32;v+=8)p[v]+=phase+time*p[v+5];
+    const right=min(W,tx+tile),bottom=min(H,ty+tile);
+    for(let y=ty;y<bottom;y++){
+      const f=(y-ty)/tile;
+      let u=p[0]+f*(p[16]-p[0]),t=p[1]+f*(p[17]-p[1]);
+      let red=p[2]+f*(p[18]-p[2]),green=p[3]+f*(p[19]-p[3]),blue=p[4]+f*(p[20]-p[4]);
+      let r=p[6]+f*(p[22]-p[6]);
+      const du=(p[8]+f*(p[24]-p[8])-u)/tile,dt=(p[9]+f*(p[25]-p[9])-t)/tile;
+      const dr=(p[10]+f*(p[26]-p[10])-red)/tile,dg=(p[11]+f*(p[27]-p[11])-green)/tile,db=(p[12]+f*(p[28]-p[12])-blue)/tile;
+      const da=(p[14]+f*(p[30]-p[14])-r)/tile;
+      let at=y*W+tx;
+      const stop=spans[2*y],start=spans[2*y+1];
+      for(let x=tx;x<right;x++,at++,u+=du,t+=dt,red+=dr,green+=dg,blue+=db,r+=da){
+        if(x>=stop&&x<start)continue;
+        const v=((t&511)<<11),j=u|0,b=grain[v|(j&2047)],n=b+(grain[v|((j+1)&2047)]-b)*(u-j);
+        const old=out[at];
+        let cr=(old&255)+tone[min(65535,n*red|0)],cg=((old>>>8)&255)+tone[min(65535,n*green|0)],cb=((old>>>16)&255)+tone[min(65535,n*blue|0)];
+        if(rings){
+          const v=smooth(1-abs(r-1.5)/.03),g=smooth(1-abs(r-3)/.03);
+          cr+=255*(.45*v+g);cg+=255*(.9*v+.85*g);cb+=255*(v+.3*g);
+        }
+        out[at]=color(min(255,cr)|0,min(255,cg)|0,min(255,cb)|0);
+      }
+    }
+ }
+}
+function render(t,a){
+ const off=(a*4096/TAU+409600)|0,stars=params.s.stars;
+ for(let i=0;i<N;i++){
+   const p=projection[i],lum=p>>>24;
+   pixels[i]=white[min(255,lum+(lum&&stars?sky[(p&8384512)|((p+off)&4095)]:0))];
+ }
+ diskPass(pixels,t,a*2048/TAU+204800);
+ updateTrail(t);tide(pixels,a,trail);
+}
+const gaussian=new F(4096),haze=new F(4096);
+for(let a=0;a<4096;a++){gaussian[a]=exp(-a/512);haze[a]=.28*exp(-.28*a/512)}
+function tide(out,angle,trail){
+ if(!params.s.tidal)return;
+ const ca=cos(angle),sa=sin(angle),step=pitch,glow=params.s.bloom?params.s.bloomStrength:0;
+ for(const s of trail){
+   if(!s[4])continue;
+   const x=s[0]*ca+s[2]*sa,y=s[1],z=-s[0]*sa+s[2]*ca;
+   const dot=x*dx+y*dy,up=y*dx-x*dy,across=Math.hypot(z,up)||1e-7;
+   const dist=Math.hypot(dot,across),phi=atan2(across,dot),st=s[3],fr=.26*st;
+   for(let sign=1;sign>=-1;sign-=2){
+     const dir=sign===1?phi:TAU-phi,ax=sign*z/across,ay=sign*up/across;
+     for(let k=0;k<1536;k++){
+       const rad=(k+.5)*step;if(rad<shadow-.5)continue;
+       const r=radius(4*k,dir);
+       if(!r||abs(r-dist)>3*fr)continue;
+       const cx=rad*ax+W/2,cy=H/2-rad*ay;
+       const width=max(.65,rad*.26/(sqrt(st)*across)),span=min(2.8*width,rad*PI);
+       if(cy<-span-1||cy>H+span+1||cx<-span||cx>W+span)continue;
+       const amp=exp(-((r-dist)**2)/(fr*fr))*1.38/sqrt(st)*1024;
+       if(amp*s[4]<.9)continue;
+       const dr=max(1,Math.ceil(step)),da=.82/rad,cs=cos(da),sn=sin(da),u=512/(width*width);
+       const c0=cos(-span/rad),s0=sin(-span/rad);
+       for(let b=0;b<dr;b++){
+         let px=(ax*c0-ay*s0)*(rad+b),py=(ay*c0+ax*s0)*(rad+b);
+         for(let a=-span;a<=span;a+=.82){
+           const ix=floor(W/2+px),iy=floor(H/2-py),p=px;
+           px=px*cs-py*sn;py=py*cs+p*sn;
+           if(ix<0||ix>=W||iy<0||iy>=H||(ix>=spans[2*iy]&&ix<spans[2*iy+1]))continue;
+           const i=iy*W+ix,q=a*a*u|0,f=amp*(gaussian[q]+glow*haze[q]),old=out[i];
+           out[i]=color(max(old&255,tone[f*s[4]|0]),max((old>>>8)&255,tone[f*s[5]|0]),max((old>>>16)&255,tone[f*s[6]|0]));
+         }
+       }
+     }
+   }
+ }
+}
+const trail=[];
+function updateTrail(t){
+  const fract=x=>x-Math.floor(x), cycle=t/16, idx=Math.floor(cycle);
+  function hash(y){let a=fract(idx*123.34),b=fract(y*345.45);const k=a*(a+34.345)+b*(b+34.345);return fract((a+k)*(b+k));}
+  const phase=hash(3.1)*2*Math.PI, inc=(hash(7.7)-.5)*1.1;
+  const smooth=x=>{x=Math.max(0,Math.min(1,x));return x*x*(3-2*x)};
+  for(let j=0;j<4;j++){
+    const c=fract(cycle)-j*.02, r=15*Math.exp(-2.708*Math.pow(Math.max(0,c),1.3));
+    const phi=phase+5*c+9*c*c*c, x=Math.cos(phi),y=Math.sin(phi)*Math.sin(inc),z=Math.sin(phi)*Math.cos(inc);
+    const st=1+16*smooth((7-r)/5.8),heat=smooth((8-r)/6.5),mix=j/3.2*.85;
+    const factor=c<0||r<1+.04?0:(1-j*.2)*(1.6+heat*3);
+    trail[j]=[r*x,r*y,r*z,st,factor*((1-.38*heat*.8)*(1-mix)+mix),factor*((.96-.18*heat*.8)*(1-mix)+.42*mix),factor*((.85+.15*heat*.8)*(1-mix)+.12*mix)];
+  }
+}
+
+
+let surface,ctx,image,view,busy=false,meshWorker,sent=null,saved=null,currentKey='',stageTime=0;
+let on=false,scheduled=false,previous=0,rotation=0,angular=0,time=0,shown=0,first=0,painted=false;
+let times=[],peak=0,motionPeak=0,revision=0,movedAt=0,wait=0,delay=0,config=0,version=-1;
+function giveBack(m){
+ const list=[m.mesh,m.paths,m.spans,m.slices,m.projection].map(t=>t.buffer);
+ return list;
+}
+function geometry(m){
+ params=m.v;
+ if(!paths.length)paths=new F(1536*193*4);
+ const {w,h,d,hgt,fov}=params,dist=Math.hypot(d,hgt);
+ if(m.buffers){
+   const b=m.buffers;
+   mesh=b.mesh;paths=b.paths;spans=b.spans;slices=b.slices;projection=b.projection;
+ }
+ if(W!==w||H!==h||mesh.length!==(Math.ceil(w/tile)+1)*(Math.ceil(h/tile)+1)*stride||projection.length!==w*h)layout(w,h);
+ dx=d/dist;dy=hgt/dist;scale=H*1.5/fov;maxSlope=pitch*1536/scale;
+ rays(dist);build();skyPass(projection,0);
+ const result={mesh,paths,spans,slices,projection,used,shadow,dx,dy,v:params};
+ self.postMessage(result,giveBack(result));
+}
+function move(a,b,k){const q=a+(b-a)*k;return abs(q-b)<.002?b:q}
+function project(now){
+ if(!view||!on||busy)return;
+ if(version===config&&sent.d===view.d&&sent.hgt===view.hgt)return;
+ const dt=stageTime?min(.080,(now-stageTime)*.001):.033,k=1-exp(-22*dt);
+ const d=sent?move(sent.d,view.d,k):view.d,hgt=sent?move(sent.hgt,view.hgt,k):view.hgt;
+ version=config;sent={...view,d,hgt};busy=true;stageTime=now;
+ meshWorker.postMessage({v:sent,buffers:saved},saved?giveBack(saved):[]);saved=null;
+}
+function receive({data:m}){
+ busy=false;
+ if(params)saved={mesh,paths,spans,slices,projection};
+ params=m.v;
+ if(!paths.length)paths=new F(1536*193*4);
+ if(params.w!==W||params.h!==H){
+   W=params.w;H=params.h;N=W*H;
+   surface.width=W;surface.height=H;
+   image=ctx.createImageData(W,H);pixels=new U(image.data.buffer);
+   cols=Math.ceil(W/tile)+1;rows=Math.ceil(H/tile)+1;pitch=sqrt(W*W+H*H)/3072;
+ }
+ ({mesh,paths,spans,slices,projection,used,shadow,dx,dy}=m);
+ if(!on)return;
+ const now=performance.now();delay=max(delay,now-stageTime);
+ project(now);queue();
+}
+function queue(){if(on&&!scheduled&&params){scheduled=true;self.requestAnimationFrame(frame)}}
+function frame(){
+ scheduled=false;if(!on)return;
+ const now=performance.now(),dt=previous?min(.1,(now-previous)*.001):0;
+ previous=now;time+=dt*view.speed;angular+=dt*view.rate;
+ rotation=move(rotation,view.rot,1-exp(-dt*25));
+ const a=rotation+angular;
+ render(time,a);ctx.putImageData(image,0,0);
+ if(!painted){self.postMessage({painted:true});painted=true}
+ const end=performance.now();
+ if(shown){const gap=end-shown;times.push(gap);peak=max(peak,gap);if(now-movedAt<650||busy)motionPeak=max(motionPeak,gap)}
+ shown=end;
+ if(!first)first=end;
+ if(end-first>=2000){
+   times.sort((a,b)=>a-b);
+   self.postMessage({fps:times.length*1000/(end-first),p95:times[floor(.95*times.length)],peak,motionPeak,rev:revision,d:params.d,hgt:params.hgt,rot:rotation,spin:0,delay});
+   times=[];peak=motionPeak=delay=0;first=end;
+ }
+ queue();
+}
+self.onmessage=({data:m})=>{
+ if(m.v){geometry(m);return}
+ if(m.stage){
+   surface=m.stage;ctx=surface.getContext('2d',{alpha:false,willReadFrequently:true});
+   const url=URL.createObjectURL(new Blob(['('+softLens.toString()+')();'],{type:'text/javascript'}));
+   meshWorker=new Worker(url);URL.revokeObjectURL(url);
+   meshWorker.onmessage=receive;
+   meshWorker.onerror=e=>self.postMessage({failure:e.message||'mesh error'});
+   maps();return;
+ }
+ if(m.pause){on=false;painted=false;first=shown=previous=stageTime=0;times=[];delay=peak=motionPeak=0;return}
+ const v=m.view;
+ if(!on){time=v.t;rotation=v.rot;angular=v.auto;previous=0}
+ const key=[v.w,v.h,JSON.stringify(v.s),v.kelvin,v.fov,v.horizon].join('/');
+ if(key!==currentKey){currentKey=key;config++;}
+ view=v;on=true;revision++;movedAt=performance.now();project(movedAt);queue();
+};
+
+}
 const cachedLab=(()=>{
   let broken=false,active=false,signature='',stage,worker,lastAngle=0;
-  const history=[];
+  let preferCPU=isLowPower,soft=false;
+  const history=[],pool={};
+  function select(cpu){
+    if(stage&&soft===cpu)return;
+    if(stage){hide();stage.removeAttribute('id')}
+    soft=cpu;
+    if(!pool[+soft]){init();pool[+soft]={stage,worker};}
+    else ({stage,worker}=pool[+soft]);
+    stage.id='hzn-raster';
+    root.classList.toggle('hzn-budget',soft);
+  }
   function hide(){
     if(stage)stage.style.display='none';
     canvas.style.opacity='';active=false;signature='';
@@ -3028,32 +3417,35 @@ const cachedLab=(()=>{
     stage.style.cssText='position:absolute;inset:0;display:none;width:100%;height:100%;pointer-events:none';
     canvas.after(stage);
     const screen=stage.transferControlToOffscreen();
-    const url=URL.createObjectURL(new Blob(['('+lensWorker.toString()+')();'],{type:'text/javascript'}));
+    const url=URL.createObjectURL(new Blob(['('+(soft?softLens:lensWorker).toString()+')();'],{type:'text/javascript'}));
     worker=new Worker(url);URL.revokeObjectURL(url);
-    worker.onerror=abort;
+    const source=worker;
+    worker.onerror=e=>{if(source===worker)abort(e)};
     worker.onmessage=({data})=>{
+      if(source!==worker)return;
       if(data.failure){abort({message:data.failure});return;}
       if(!active||broken||document.hidden||!inView)return;
       if(data.painted){
         stage.style.display='block';canvas.style.opacity='0';window.__hznFrame=true;
-        $('hznRuntime').textContent='GPU LIVE · ORBIT · '+canvas.width+'×'+canvas.height;return;
+        $('hznRuntime').textContent=(soft?'LIVE · ORBIT · ':'GPU LIVE · ORBIT · ')+canvas.width+'×'+canvas.height;return;
       }
       const status=$('hznRuntime');
       if(status&&data.fps){
-        history.push(data.fps.toFixed(1)+'fps p95 '+Math.round(data.p95)+'ms max '+Math.round(data.peak)+'ms move '+Math.round(data.motionPeak)+'ms · r '+data.d.toFixed(1)+' h '+data.hgt.toFixed(1)+' angle '+data.rot.toFixed(2)+' spin '+data.spin+' #'+data.rev);
+        history.push(data.fps.toFixed(1)+'fps p95 '+Math.round(data.p95)+'ms max '+Math.round(data.peak)+'ms move '+Math.round(data.motionPeak)+'ms · r '+data.d.toFixed(1)+' h '+data.hgt.toFixed(1)+' angle '+data.rot.toFixed(2)+' spin '+data.spin+' #'+data.rev+(data.delay?' lens '+Math.round(data.delay)+'ms':''));
+        if(!soft&&!data.spin&&data.fps<28)preferCPU=true;
         if(history.length>8)history.shift();
         status.title=history.join(' | ');
-        status.textContent='GPU LIVE · '+data.fps.toFixed(1)+' FPS · '+canvas.width+'×'+canvas.height+' · '+state.steps+' RAY STEPS · '+(computeConnected?'REMOTE CONNECTED':'REMOTE OFFLINE');
+        status.textContent=(soft?'LIVE · ':'GPU LIVE · ')+data.fps.toFixed(1)+' FPS · '+canvas.width+'×'+canvas.height+' · '+state.steps+' RAY STEPS · '+(computeConnected?'REMOTE CONNECTED':'REMOTE OFFLINE');
       }
     };
-    worker.postMessage({stage:screen,paths:pathFragment,orbit:workerOrbit,full:mainFragment,bright:brightFragment,blur:blurFragment,finish:compositeFragment,noise:noisePixels},[screen]);
+    worker.postMessage(soft?{stage:screen}:{stage:screen,paths:pathFragment,orbit:workerOrbit,full:mainFragment,bright:brightFragment,blur:blurFragment,finish:compositeFragment,noise:noisePixels},[screen]);
   }
   function schedule(t,angle,tg){
     if(broken||!canvas.transferControlToOffscreen||!window.Worker||tg||uniforms.uRemoteKerrActive.value){
       if(active){hide();perfLast=0;perfFrames=0;}return false;
     }
     try{
-      if(!stage)init();
+      select(preferCPU&&Math.abs(state.spin)<.0001);
       const w=canvas.width,h=canvas.height;
       lastAngle=angle-dragAngle;
       const sig=[w,h,dragHeight,dragAngle,simSpeed,state.obsDistance,JSON.stringify(state),uniforms.uFov.value,uniforms.uHor.value,uniforms.uBaseKelvin.value].join(':');
