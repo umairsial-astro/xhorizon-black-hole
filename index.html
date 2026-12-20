@@ -526,13 +526,16 @@ function updateStats(){
    ========================================================================= */
 const canvas = $('hzn-canvas');
 const renderer = new THREE.WebGLRenderer({ canvas, antialias:false, powerPreference:'high-performance' });
-let DPR = Math.min(window.devicePixelRatio || 1, isSmallScreen ? 1.25 : 1.65);
+let DPR = Math.min(window.devicePixelRatio || 1, innerWidth<=760 ? 2.25 : 1.75, Math.sqrt(3200000 / Math.max(1,innerWidth*innerHeight)));
 const pixelScale = budget => Math.min(1, Math.sqrt(budget / (innerWidth*innerHeight))/DPR);
-let adaptiveScale = pixelScale(105000);
+// Keep the final composite and overlay sharp. Adapt only the costly geodesic pass.
+const rayFloor=()=>pixelScale(Math.min(isLowPower?255000:430000, Math.max(170000, innerWidth*innerHeight*.42)));
+const rayCeiling=()=>pixelScale(isConstrainedDevice?1250000:2450000);
+let adaptiveScale = pixelScale(isConstrainedDevice?380000:760000);
 if (window.self !== window.top) {
   document.documentElement.classList.add('embeddedLab');
 }
-renderer.setPixelRatio(DPR * adaptiveScale);
+renderer.setPixelRatio(DPR);
 renderer.setSize(window.innerWidth, window.innerHeight);
 
 const scene = new THREE.Scene();
@@ -640,8 +643,9 @@ vec3 kelvinToRGB(float K){
 }
 
 vec3 gravAccel(vec3 p, float h2){
-  float r = length(p);
-  return -1.5 * h2 * p / (r*r*r*r*r);
+  float ir = inversesqrt(max(dot(p,p),1e-12));
+  float ir2 = ir*ir;
+  return (-1.5*h2*ir2*ir2*ir)*p;
 }
 
 /* Infalling star: a Gaussian body on a plunging spiral. Along the radial axis it is stretched by
@@ -701,6 +705,7 @@ void main(){
 
   bool captured = false;
   float minR = 999.0;
+  float tidalR = 15.0*exp(-2.708*pow(fract(iTime/16.0),1.3));
 
   for(int i=0;i<MAX_STEPS;i++){
     if(float(i) >= uSteps) break;
@@ -730,7 +735,7 @@ void main(){
 
     vec3 newPos = pos + velNew*dt;
 
-    if(uTidal > 0.5 && r < 17.0 && abs(r - 15.0*exp(-2.708*pow(fract(iTime/16.0),1.3))) < 5.5){
+    if(uTidal > 0.5 && r < 17.0 && abs(r - tidalR) < 5.5){
       color += starGlow(posMid)*dt*3.2*transmittance;
     }
 
@@ -845,11 +850,17 @@ void main(){
 const compositeFragment = `
 precision highp float;
 uniform sampler2D uScene;
+uniform vec2 uRayPixel;
 uniform sampler2D uBloom;
 uniform float uBloomStrength;
 varying vec2 vUv;
 void main(){
-  vec3 c = texture2D(uScene, vUv).rgb + texture2D(uBloom, vUv).rgb*uBloomStrength;
+  vec3 base = texture2D(uScene,vUv).rgb;
+  vec2 dx = vec2(uRayPixel.x,0.0), dy = vec2(0.0,uRayPixel.y);
+  vec3 nearAvg = 0.25*(texture2D(uScene,vUv+dx).rgb+texture2D(uScene,vUv-dx).rgb+
+                       texture2D(uScene,vUv+dy).rgb+texture2D(uScene,vUv-dy).rgb);
+  vec3 c = base + clamp(0.38*(base-nearAvg),-0.22*base,0.22*base);
+  if(uBloomStrength>0.0) c += texture2D(uBloom,vUv).rgb*uBloomStrength;
   c = vec3(1.0) - exp(-c*1.55);
   c = pow(c, vec3(0.95));
   gl_FragColor = vec4(c, 1.0);
@@ -874,19 +885,20 @@ const brightUniforms = { uTex:{ value:null }, uThreshold:{ value:0.62 } };
 const brightMaterial = new THREE.ShaderMaterial({ uniforms:brightUniforms, vertexShader:commonVertex, fragmentShader:brightFragment });
 const blurUniforms = { uTex:{ value:null }, uTexel:{ value:new THREE.Vector2() }, uDir:{ value:new THREE.Vector2(1,0) } };
 const blurMaterial = new THREE.ShaderMaterial({ uniforms:blurUniforms, vertexShader:commonVertex, fragmentShader:blurFragment });
-const compUniforms = { uScene:{ value:null }, uBloom:{ value:null }, uBloomStrength:{ value:0.7 } };
+const compUniforms = { uRayPixel:{value:new THREE.Vector2()}, uScene:{ value:null }, uBloom:{ value:null }, uBloomStrength:{ value:0.7 } };
 const compMaterial = new THREE.ShaderMaterial({ uniforms:compUniforms, vertexShader:commonVertex, fragmentShader:compositeFragment });
 
 const rtOpts = { minFilter:THREE.LinearFilter, magFilter:THREE.LinearFilter, depthBuffer:false, stencilBuffer:false, type:renderer.extensions.has("EXT_color_buffer_float")?THREE.HalfFloatType:THREE.UnsignedByteType };
 let rtScene, rtA, rtB;
 function buildTargets(){
-  [rtScene, rtA, rtB].forEach(rt => rt && rt.dispose());
+
   const w = Math.max(2, Math.floor(window.innerWidth*DPR*adaptiveScale));
   const h = Math.max(2, Math.floor(window.innerHeight*DPR*adaptiveScale));
-  rtScene = new THREE.WebGLRenderTarget(w, h, rtOpts);
+  compUniforms.uRayPixel.value.set(1/w,1/h);
+  if(rtScene) rtScene.setSize(w,h); else rtScene = new THREE.WebGLRenderTarget(w, h, rtOpts);
   const bw = Math.max(2, Math.floor(w/3)), bh = Math.max(2, Math.floor(h/3));
-  rtA = new THREE.WebGLRenderTarget(bw, bh, rtOpts);
-  rtB = new THREE.WebGLRenderTarget(bw, bh, rtOpts);
+  if(rtA) rtA.setSize(bw,bh); else rtA = new THREE.WebGLRenderTarget(bw, bh, rtOpts);
+  if(rtB) rtB.setSize(bw,bh); else rtB = new THREE.WebGLRenderTarget(bw, bh, rtOpts);
   blurUniforms.uTexel.value.set(1/bw, 1/bh);
 }
 buildTargets();
@@ -1174,7 +1186,7 @@ el.reset.addEventListener('click', () => {
    TESTING GROUND — objects, physics, visuals
    ========================================================================= */
 const FX = $('hzn-fx'), fctx = FX.getContext('2d');
-let FDPR = Math.min(window.devicePixelRatio || 1, 2) * adaptiveScale;
+let FDPR = DPR;
 let FW = 0, FH = 0;
 function sizeFx(){ FW = window.innerWidth; FH = window.innerHeight; FX.width = FW*FDPR; FX.height = FH*FDPR; fctx.setTransform(FDPR,0,0,FDPR,0,0); }
 sizeFx();
@@ -1707,10 +1719,10 @@ aTex.minFilter = aTex.magFilter = THREE.NearestFilter; aTex.needsUpdate = true;
 const U3 = { uAlphaTab:{ value:aTex }, uBH:{ value:new THREE.Vector3(0,0,-100) }, uImage:{ value:1 }, uPtScale:{ value:1000 } };
 try{
   r3 = new THREE.WebGLRenderer({ canvas:cv3, alpha:true, antialias:!isConstrainedDevice, powerPreference:'high-performance' });
-  r3.setPixelRatio(DPR*adaptiveScale); r3.setSize(window.innerWidth, window.innerHeight, false); r3.setClearColor(0x000000, 0); r3.autoClear = false;
+  r3.setPixelRatio(DPR); r3.setSize(window.innerWidth, window.innerHeight, false); r3.setClearColor(0x000000, 0); r3.autoClear = false;
   scene3 = new THREE.Scene(); cam3 = new THREE.PerspectiveCamera(36.8699, window.innerWidth/window.innerHeight, .5, 3000);
 }catch(e){ r3 = null; }
-function resize3D(){ if(!r3) return; r3.setPixelRatio(DPR*adaptiveScale); r3.setSize(window.innerWidth, window.innerHeight, false); cam3.aspect = window.innerWidth/window.innerHeight; cam3.updateProjectionMatrix(); U3.uPtScale.value = 1.5*window.innerHeight*DPR*adaptiveScale; }
+function resize3D(){ if(!r3) return; r3.setPixelRatio(DPR); r3.setSize(window.innerWidth, window.innerHeight, false); cam3.aspect = window.innerWidth/window.innerHeight; cam3.updateProjectionMatrix(); U3.uPtScale.value = 1.5*window.innerHeight*DPR; }
 
 const LENS_GLSL = `
 uniform sampler2D uAlphaTab;
@@ -2430,7 +2442,7 @@ tgBtn.addEventListener('click', () => setMode(mode==='tg' ? 'lab' : 'tg'));
    ANIMATE
    ========================================================================= */
 let lastT = 0, obsTick = 0, simTime = 0;
-let perfFrames = 0, perfLast = performance.now(), lastScaleChange = 0, qualityScale = 1;
+let perfFrames = 0, perfLast = performance.now(), lastScaleChange = 0;
 let animationQueued = false, hadFx=false, inView=true;
 new IntersectionObserver(([e])=>{inView=e.isIntersecting;if(inView)queueAnimate()}).observe(canvas);
 function queueAnimate(){ if(animationQueued) return; animationQueued=true; requestAnimationFrame(() => { animationQueued=false; animate(); }); }
@@ -2453,9 +2465,9 @@ function animate(){
   cF.set(0,0,0).sub(cpv).normalize();
   cR.set(0,1,0).cross(cF).normalize();
   cU.copy(cF).cross(cR).normalize();
-  const m = new THREE.Matrix3();
+  const m = uniforms.camMat.value;
   m.set(cR.x, cU.x, cF.x, cR.y, cU.y, cF.y, cR.z, cU.z, cF.z);
-  uniforms.camMat.value.copy(m);
+
 
   const camR = cpv.length();
   uniforms.uBound.value = Math.max(60, camR+6);
@@ -2473,17 +2485,13 @@ function animate(){
   const now = performance.now();
   if(now - perfLast > 1250){
     const fps = perfFrames / Math.max(.001, (now-perfLast)/1000);
-    const desired = fps < 25 ? Math.max(pixelScale(38000), adaptiveScale*Math.max(.58, Math.sqrt(fps/30))) : fps > 47 ? Math.min(pixelScale(1800000),adaptiveScale*1.18) : adaptiveScale;
-    const targetQuality = fps < 28 ? .55 : (fps < 38 ? .7 : (fps < 48 ? .85 : 1));
-    qualityScale += (targetQuality-qualityScale)*.35;
-    uniforms.uSteps.value = Math.max(150, Math.round(state.steps*qualityScale));
-    if(Math.abs(desired-adaptiveScale) > .012 && now-lastScaleChange > 1400){
-      adaptiveScale = desired; FDPR = Math.min(window.devicePixelRatio || 1, 2)*adaptiveScale;
-      renderer.setPixelRatio(DPR*adaptiveScale); renderer.setSize(window.innerWidth,window.innerHeight,false);
-      if(r3){ r3.setPixelRatio(DPR*adaptiveScale); r3.setSize(window.innerWidth,window.innerHeight,false); U3.uPtScale.value=1.5*window.innerHeight*DPR*adaptiveScale; }
-      sizeFx(); buildTargets(); lastScaleChange=now;
+    const desired = fps < 26 ? Math.max(rayFloor(),adaptiveScale*Math.max(.72,Math.sqrt(fps/32))) :
+        fps > 43 ? Math.min(rayCeiling(),adaptiveScale*1.16) : adaptiveScale;
+    if(Math.abs(desired-adaptiveScale) > .012 && now-lastScaleChange > 1800){
+      adaptiveScale=desired;
+      buildTargets(); lastScaleChange=now;
     }
-    const status = $('hznRuntime'); if(status) status.textContent = `GPU LIVE · ${Math.round(fps)} FPS · ${Math.round(DPR*adaptiveScale*100)/100}× DPR · ${Math.round(uniforms.uSteps.value)} RAY STEPS · ${computeConnected?'REMOTE CONNECTED':'REMOTE OFFLINE'}`;
+    const status = $('hznRuntime'); if(status) status.textContent = `GPU LIVE · ${Math.round(fps)} FPS · ${Math.round(DPR*100)/100}× DPR · ${rtScene.width}×${rtScene.height} RAYS · ${Math.round(uniforms.uSteps.value)} RAY STEPS · ${computeConnected?'REMOTE CONNECTED':'REMOTE OFFLINE'}`;
     perfFrames=0; perfLast=now;
   }
   queueAnimate();
@@ -2491,9 +2499,10 @@ function animate(){
 
 let resizeTimer = null;
 window.addEventListener('resize', () => {
-  DPR = Math.min(window.devicePixelRatio || 1, isSmallScreen ? 1.25 : 1.65);
-  FDPR = Math.min(window.devicePixelRatio || 1, 2)*adaptiveScale;
-  renderer.setPixelRatio(DPR*adaptiveScale);
+  DPR = Math.min(window.devicePixelRatio || 1, innerWidth<=760 ? 2.25 : 1.75, Math.sqrt(3200000 / Math.max(1,innerWidth*innerHeight)));
+  FDPR = DPR;
+  adaptiveScale=Math.max(rayFloor(),Math.min(rayCeiling(),adaptiveScale));
+  renderer.setPixelRatio(DPR);
   renderer.setSize(window.innerWidth, window.innerHeight);
   uniforms.iResolution.value.set(window.innerWidth, window.innerHeight);
   sizeFx(); resize3D();
