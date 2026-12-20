@@ -2764,7 +2764,8 @@ void main(){
   float outerLimit=max(18.,uDiskOuter+1.);
   int first=(block-1)*16;
   int j=0;
-  slot0=vec4(0.);slot1=vec4(0.);slot2=vec4(0.);slot3=vec4(0.);
+  vec4 accum0,accum1,accum2,accum3;
+  accum0=vec4(0.);accum1=vec4(0.);accum2=vec4(0.);accum3=vec4(0.);
   // Rays initially head inward. March only as far as this block needs.
   for(int stepIndex=0;stepIndex<900;++stepIndex){
     if(float(stepIndex)>=uSteps||r<uHor||r>uBound||(r>outerLimit&&dot(p,v)>0.))break;
@@ -2783,17 +2784,18 @@ void main(){
         if(a>nextPhi)break;
         float val=mix(inv,1./nr,clamp((a-phi)/max(nextPhi-phi,1.e-8),0.,1.));
         int s=j&3;
-        if(j<4)slot0[s]=val;
-        else if(j<8)slot1[s]=val;
-        else if(j<12)slot2[s]=val;
-        else slot3[s]=val;
+        if(j<4)accum0[s]=val;
+        else if(j<8)accum1[s]=val;
+        else if(j<12)accum2[s]=val;
+        else accum3[s]=val;
         j++;
       }
       if(j>=16)break;
     }
     r=nr;closest=min(closest,nr);phi=nextPhi;
   }
-  if(block==0)slot0=vec4(v,closest,r<uHor?-phi:phi);
+  if(block==0)accum0=vec4(v,closest,r<uHor?-phi:phi);
+  slot0=accum0;slot1=accum1;slot2=accum2;slot3=accum3;
 }
 `;
 const workerOrbit=orbitFragment.slice(0,orbitFragment.indexOf("float orbitR("))+`uniform highp sampler2D uPaths1,uPaths2,uPaths3;
