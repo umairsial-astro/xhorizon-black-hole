@@ -2739,10 +2739,242 @@ tgBtn.addEventListener('click', () => setMode(mode==='tg' ? 'lab' : 'tg'));
 /* =========================================================================
    ANIMATE
    ========================================================================= */
+function labRaster(){
+'use strict';
+const TAU=2*Math.PI, PI=Math.PI, {sqrt,cos,sin,atan2,exp,log,min,max,abs,floor}=Math;
+const smooth=x=>x<0?0:x>1?1:x*x*(3-2*x);
+const U=Uint32Array,F=Float32Array,B=Uint8Array;
+const color=(r,g,b)=>0xff000000|r|(g<<8)|(b<<16);
+let seed=501;function rand(){seed=(Math.imul(1664525,seed)+1013904223)>>>0;return seed/4294967296}
+let sky,grain;const tone=new B(65536),white=new U(256);
+for(let i=0;i<tone.length;i++)tone[i]=Math.round(255*(1-exp(-1.55*i/1024))**.95);
+for(let i=0;i<256;i++)white[i]=color(i*.90,i*.94,i);
+function maps(){
+  // Direction atlas: each row is a circle of constant declination.
+  sky=new B(4096*2048);grain=new B(2048*512);
+  for(let i=0;i<53000;i++){
+    const x=rand()*4096|0,y=rand()*2046+1|0,at=x+4096*y;
+    const power=rand()**5,lum=6+power*248,halo=lum*power*.4|0;
+    sky[at]=lum;
+    if(halo>1)for(const d of [-1,1,-4096,4096])sky[at+d]=max(sky[at+d],halo);
+  }
+  const wave=new F(grain.length);
+  for(let f=0;f<6;f++){
+    const nx=16<<f,ny=32<<f,z=new F(nx*ny);for(let i=0;i<z.length;i++)z[i]=rand();
+    for(let r=0;r<512;r++){
+      const v=r*ny/512,i=(v|0)*nx,j=(i+nx)%z.length,t=smooth(v%1);
+      for(let x=0;x<2048;x++){
+        const a=x*nx/2048,b=a|0,c=(b+1)%nx,u=smooth(a-b);
+        wave[r*2048+x]+=((z[i+b]*(1-u)+z[i+c]*u)*(1-t)+(z[j+b]*(1-u)+z[j+c]*u)*t)*(.5/(1<<f));
+      }
+    }
+  }
+  for(let i=0;i<wave.length;i++){
+    const n=wave[i],n2=wave[(2*i+78131)&1048575];
+    grain[i]=min(255,112*(.45+1.15*n*n2+.5*smooth((n-.55)/.4)));
+  }
+}
+let W,H,Y,N,scale,dx,dy,paths,maxSlope,params,skymap,mask,ring,ids,uv,rates,red,green,blue,used,frame,texture,base,work,spin;
+function radius(k,a){
+  if(a>=TAU||a>paths[k+3])return 0;
+  let f=a*191/TAU,j=k+6144*((f|0)+1),p=paths[j],q=paths[j+6144]||p;
+  return p>0?1/(p+(q-p)*(f%1)):0;
+}
+function prepare(m){
+  if(!sky)maps();seed=501;
+  params=m;W=m.w;H=m.h;Y=m.y;N=m.rows*W;paths=m.paths;maxSlope=m.slope;scale=H*1.5/m.fov;
+  const dist=Math.hypot(m.d,m.hgt);dx=m.d/dist;dy=m.hgt/dist;
+  const s=m.s;
+  if(!skymap||skymap.length!==N){
+    skymap=new U(N);mask=new B(N);ring=new U(N);ids=new U(2*N);uv=new U(2*N);
+    rates=new F(2*N);red=new F(2*N);green=new F(2*N);blue=new F(2*N);
+  }else{mask.fill(0);ring.fill(0);skymap.fill(0)}
+  used=0;
+  for(let i=0;i<N;i++){
+    const sx=i%W+.5-W*.5,sy=H*.5-((i/W|0)+Y+.5),rr=sqrt(sx*sx+sy*sy)||1e-9;
+    const k=4*min(1535,floor(rr*1536/(scale*maxSlope)));
+    if(paths[k+3]<0)continue;
+    const tx=-dy*sy/rr,ty=dx*sy/rr,tz=sx/rr;
+    const vx=paths[k]*dx+paths[k+1]*tx,vy=paths[k]*dy+paths[k+1]*ty,vz=paths[k+1]*tz;
+    const lon=(atan2(vz,vx)*4096/TAU+4096)|0,lat=(1023.5+Math.asin(max(-1,min(1,vy)))*2047/PI)|0;
+    skymap[i]=(lat<<12)|(lon&4095);
+    const band=exp(-26*(.25*vx+.92*vy+.3*vz)**2);
+    let ambient=1+band*(5+rand()*5),tr=1;
+    const hit=(atan2(-dy,ty)+PI)%PI;
+    for(let n=0;n<2;n++){
+      const a=hit+n*PI,rd=radius(k,a);
+      if(rd<=s.diskInner||rd>=s.diskOuter)continue;
+      const px=dx*cos(a)+tx*sin(a),pz=tz*sin(a),phi=atan2(pz,px);
+      const speed=min(.6,sqrt(.5/rd)),beta=speed*pz*m.d/sqrt((m.d-rd*px)**2+m.hgt*m.hgt+(rd*pz)**2);
+      const gf=(s.doppler?sqrt(1-speed*speed)/(1-beta):1)*(s.redshift?sqrt(max(.0005,1-1/rd)):1);
+      const ratio=s.diskInner/rd,flux=min(1.6,ratio**3*(1-sqrt(ratio))/.05665);
+      const temp=max(10,m.kelvin*sqrt(sqrt(flux))*.01);
+      const dens=min(.97,s.diskDensity*smooth((rd-s.diskInner)/.15)*smooth((s.diskOuter-rd)/.6));
+      const intensity=flux*min(4,max(.05,gf**3))*s.diskBrightness*dens*tr*1024/112;
+      const j=used++;
+      ids[j]=i; uv[j]=(((log(rd)*132|0)&511)<<11)|((phi*2048/TAU+2048)&2047);
+      rates[j]=1.4*s.swirl*2048/(TAU*sqrt(rd));
+      red[j]=intensity;green[j]=intensity*max(0,min(1,(99.4708*log(temp)-161.1196)/255));blue[j]=temp<=19?0:intensity*max(0,min(1,(138.5177*log(temp-10)-305.0448)/255));
+      tr*=1-.9*dens;
+      if(s.rings){const f=smooth(1-abs(rd-1.5)/.03),g=smooth(1-abs(rd-3)/.03);ring[i]=color(255*min(1,.45*f+g),255*min(1,.9*f+.85*g),255*min(1,f+.3*g))}
+    }
+    const glow=smooth((1.5-paths[k+2])/.48);
+    if(glow>0)ambient+=230*glow*glow;
+    mask[i]=max(1,min(255,ambient*tr));
+  }
+  if(s.bloom && s.bloomStrength>0){
+    const gw=(W+7>>3)+2,gh=(m.rows+7>>3)+2,grid=new F(gw*gh),scratch=new F(gw*gh);
+    for(let j=0;j<used;j++){const id=ids[j],b=red[j]*.09;grid[gw*(1+((id/W)>>3))+1+((id%W)>>3)]+=max(0,b-.35)*.7;}
+    for(let t=0;t<3;t++){
+      for(let i=1;i<grid.length-1;i++)scratch[i]=(grid[i-1]+2*grid[i]+grid[i+1])*.25;
+      for(let i=gw;i<grid.length-gw;i++)grid[i]=(scratch[i-gw]+2*scratch[i]+scratch[i+gw])*.25;
+    }
+    for(let i=0;i<N;i++){
+      const x=i%W,y=(i/W)|0,k=gw*(1+(y>>3))+1+(x>>3),a=(x&7)/8,b=(y&7)/8;
+      const glow=((grid[k]*(1-a)+grid[k+1]*a)*(1-b)+(grid[k+gw]*(1-a)+grid[k+gw+1]*a)*b)*s.bloomStrength;
+      if(glow>=1&&mask[i])mask[i]=min(255,mask[i]+glow);
+    }
+  }
+}
+function render(t,angle,buffer){
+ const out=new U(buffer),shift=(angle*4096/TAU+4096000)|0,spinPhase=angle*2048/TAU+204800;
+ const stars=params.s.stars;
+ for(let i=0;i<N;i++){
+   const bg=mask[i],ref=skymap[i];
+   let lum=bg;
+   if(bg&&stars)lum+=sky[(ref&~4095)|((ref+shift)&4095)];
+   out[i]=ring[i]||white[min(255,lum)];
+ }
+ for(let j=0;j<used;j++){
+   const a=uv[j],x=(a&2047)+spinPhase+t*rates[j],p=a&~2047,k=x|0;
+   const v=grain[p|(k&2047)],noise=v+(grain[p|((k+1)&2047)]-v)*(x-k);
+   const i=ids[j],bg=out[i];
+   const r=tone[min(65535,noise*red[j]|0)],g=tone[min(65535,noise*green[j]|0)],b=tone[min(65535,noise*blue[j]|0)];
+   out[i]=color(min(255,r+(bg&255)),min(255,g+((bg>>>8)&255)),min(255,b+((bg>>>16)&255)));
+ }
+ return out;
+}
+
+function tide(out,angle,trail){
+ if(!params.s.tidal)return;
+ const ca=cos(angle),sa=sin(angle),step=scale*maxSlope/1536;
+ for(const s of trail){
+   if(!s[4])continue;
+   const x=s[0]*ca+s[2]*sa,y=s[1],z=-s[0]*sa+s[2]*ca;
+   const dot=x*dx+y*dy,up=y*dx-x*dy,across=Math.hypot(z,up)||1e-7;
+   const dist=Math.hypot(dot,across),phi=atan2(across,dot),st=s[3],fr=.26*st;
+   for(let sign=1;sign>=-1;sign-=2){
+     const dir=sign===1?phi:TAU-phi,ax=sign*z/across,ay=sign*up/across;
+     for(let k=0;k<1536;k++){
+       const r=radius(4*k,dir);
+       if(!r||abs(r-dist)>3*fr)continue;
+       const rad=(k+.5)*step,cx=rad*ax+W/2,cy=H/2-rad*ay;
+       const width=max(.65,rad*.26/(sqrt(st)*across)),span=min(2.8*width,rad*PI);
+       if(cy<Y-span-1||cy>Y+N/W+span+1||cx<-span||cx>W+span)continue;
+       const amp=exp(-((r-dist)**2)/(fr*fr))*1.38/sqrt(st);
+       const dr=max(1,Math.ceil(step));
+       for(let b=0;b<dr;b++)for(let a=-span;a<=span;a+=.82){
+         const da=a/rad,px=ax*cos(da)-ay*sin(da),py=ay*cos(da)+ax*sin(da);
+         const ix=floor(W/2+(rad+b)*px),iy=floor(H/2-(rad+b)*py)-Y;
+         if(ix<0||ix>=W||iy<0||iy>=N/W)continue;
+         const i=iy*W+ix;if(!mask[i])continue;
+         const u=a*a/(width*width),f=amp*(exp(-u)+(params.s.bloom?params.s.bloomStrength*.28*exp(-.28*u):0))*1024,old=out[i];
+         out[i]=color(max(old&255,tone[f*s[4]|0]),max((old>>>8)&255,tone[f*s[5]|0]),max((old>>>16)&255,tone[f*s[6]|0]));
+       }
+     }
+   }
+ }
+}
+self.onmessage=({data:m})=>{
+ if(m.config){prepare(m.config);self.postMessage({ready:true,version:m.version});return}
+ const out=render(m.t,m.angle,m.buffer);tide(out,m.angle,m.trail);
+ self.postMessage({buffer:out.buffer,id:m.id},[out.buffer]);
+};
+}
+// Parallel, full-display-resolution raster cache for spherical views.
+// Each strip shares the same orbital table. Only one complete frame can be pending.
+const cachedLab=(()=>{
+  let enabled=false,broken=false,version=0,job=0,building=false,busy=false,active=false,signature='',pending=0;
+  let workers=[],stage=null,ctx=null,started=0,completed=0,previous=0,intervals=[],samples=[];
+  const hide=()=>{if(stage)stage.style.display='none';canvas.style.opacity='';active=false;};
+  const abort=e=>{broken=true;hide();workers.forEach(w=>w.worker.terminate());workers=[];busy=building=false;console.warn('Continuing on WebGL',e?.message||'');queueAnimate();};
+  function init(){
+    const url=URL.createObjectURL(new Blob(['('+labRaster.toString()+')();'],{type:'text/javascript'}));
+    stage=document.createElement('canvas');stage.id='hzn-raster';
+    stage.style.cssText='position:absolute;inset:0;display:none;width:100%;height:100%;pointer-events:none';
+    canvas.after(stage);ctx=stage.getContext('2d',{alpha:false,willReadFrequently:true});
+    const count=Math.min(4,Math.max(2,(navigator.hardwareConcurrency||4)-1));
+    for(let i=0;i<count;i++){
+      const worker=new Worker(url),item={worker};workers.push(item);
+      worker.onerror=abort;
+      worker.onmessage=({data})=>{
+        if(data.ready){if(data.version===version&&!--pending){building=false;started=previous=0;completed=0;intervals=[];}return;}
+        if(data.id!==job)return;
+        item.buffer=data.buffer;
+        if(--pending)return;
+        busy=false;
+        if(!active||broken||document.hidden||!inView)return;
+        for(const c of workers)ctx.putImageData(new ImageData(new Uint8ClampedArray(c.buffer),stage.width,c.rows),0,c.y);
+        if(stage.style.display!=='block'){stage.style.display='block';canvas.style.opacity='0';}
+        const now=performance.now();
+        if(!started)started=now;
+        if(previous){intervals.push(now-previous);completed++;}
+        previous=now;
+        if(now-started>=2000){
+          const fps=completed*1000/(now-started),p95=intervals.slice().sort((a,b)=>a-b)[Math.floor(.95*intervals.length)];
+          const status=$('hznRuntime');
+          if(status)status.textContent='LIVE · '+fps.toFixed(1)+' FPS · '+stage.width+'×'+stage.height+' · '+state.steps+' RAY STEPS · '+(computeConnected?'REMOTE CONNECTED':'REMOTE OFFLINE');
+          samples.push({fps:+fps.toFixed(1),p95:+p95.toFixed(1),frames:completed});
+          if(samples.length>10)samples.shift();
+          if(status)status.title='Completed frames · last 2s intervals: '+samples.map(m=>m.fps+' fps / p95 '+m.p95+'ms').join(', ');
+          started=now;completed=0;intervals=[];
+        }
+      };
+    }
+    URL.revokeObjectURL(url);
+  }
+  function schedule(t,angle,tg){
+    if(!enabled||broken||tg||Math.abs(state.spin)>.0001||uniforms.uRemoteKerrActive.value){
+      if(active){hide();perfLast=0;perfFrames=0;}
+      return false;
+    }
+    try{
+      if(!stage)init();
+      active=true;
+      if(building||busy)return true;
+      // Orbit with the camera immediately. Rebuild only for a changed lens, observer height or physical parameters.
+      const w=canvas.width,h=canvas.height;
+      if(!w||h<workers.length)return false;
+      const sig=[w,h,dragHeight,state.obsDistance,JSON.stringify(state)].join(':');
+      if(sig!==signature){
+        signature=sig;building=true;version++;pending=workers.length;
+        if(stage.width!==w||stage.height!==h){stage.width=w;stage.height=h}
+        curDist=state.obsDistance;curH=dragHeight;
+        const radius=Math.hypot(curDist,curH);
+        cpv.set(Math.cos(angle)*curDist,curH,Math.sin(angle)*curDist);
+        uniforms.camPos.value.copy(cpv);uniforms.uBound.value=Math.max(60,radius+6);
+        uniforms.uMaxDt.value=radius>40?Math.min(1.6,.28+(radius-40)*.02):.28;
+        refreshPaths();
+        for(let i=0;i<workers.length;i++){
+          const item=workers[i],y=Math.floor(i*h/workers.length),rows=Math.floor((i+1)*h/workers.length)-y;
+          item.y=y;item.rows=rows;item.buffer=new ArrayBuffer(w*rows*4);
+          item.worker.postMessage({version,config:{w,h,y,rows,s:{...state},d:curDist,hgt:curH,paths:pathData,slope:uniforms.uSlope.value,fov:uniforms.uFov.value,kelvin:uniforms.uBaseKelvin.value}});
+        }
+        return true;
+      }
+      const trail=trailPos.map((v,i)=>[v.x,v.y,v.z,v.w,trailRGB[i].x,trailRGB[i].y,trailRGB[i].z]);
+      pending=workers.length;job++;busy=true;
+      for(const item of workers)item.worker.postMessage({t,angle,trail,id:job,buffer:item.buffer},[item.buffer]);
+      return true;
+    }catch(err){abort(err);return false;}
+  }
+  return {schedule,enable(){enabled=true},reset(){started=previous=0;completed=0;intervals=[];}};
+})();
+
 let lastT = 0, obsTick = 0, simTime = 0;
 let perfFrames = 0, perfLast = 0, lastScaleChange = 0;
 let animationQueued = false, hadFx=false, inView=true;
-new IntersectionObserver(([e])=>{inView=e.isIntersecting;if(inView)queueAnimate()}).observe(canvas);
+new IntersectionObserver(([e])=>{inView=e.isIntersecting;if(inView){cachedLab.reset();queueAnimate()}}).observe(canvas);
 function queueAnimate(){ if(animationQueued) return; animationQueued=true; requestAnimationFrame(() => { animationQueued=false; animate(); }); }
 function animate(){
   const t = clock.getElapsedTime();
@@ -2780,6 +3012,10 @@ function animate(){
     obsTick += dt; if(obsTick > .2){ obsTick = 0; if(selected) renderObs(false); }
   }
   if(uniforms.uTidal.value)updateTrail(simTime);
+  if(cachedLab.schedule(simTime,angle,tg)){
+    if(hadFx){render3D(simTime,false);drawFx(simTime);hadFx=false;}
+    queueAnimate();return;
+  }
   renderFrame();
   window.__hznFrame = true;
   render3D(simTime, tg);
@@ -2787,6 +3023,7 @@ function animate(){
   const now = performance.now();
   if(perfFrames>=3 && now - perfLast > 1250){
     const fps = perfFrames / Math.max(.001, (now-perfLast)/1000);
+    if(fps<30 && !tg && !state.spin && !uniforms.uRemoteKerrActive.value && window.Worker)cachedLab.enable();
     if(fps<20)uniforms.uFast.value=1;else if(fps>48 && Math.abs(uniforms.uSpin.value)>.0001)uniforms.uFast.value=0;
     root.classList.toggle('hzn-budget',uniforms.uFast.value===1);
     const desired = fps < 26 ? Math.max(rayFloor(),adaptiveScale*Math.max(.72,Math.sqrt(fps/32))) :
@@ -2829,7 +3066,7 @@ canvas.addEventListener('webglcontextrestored', () => {
   }
 });
 document.addEventListener('visibilitychange', () => {
-  lastT = clock.getElapsedTime(); perfLast = performance.now(); perfFrames = 0;
+  cachedLab.reset();lastT = clock.getElapsedTime(); perfLast = performance.now(); perfFrames = 0;
   if(!document.hidden) queueAnimate();
 });
 window.addEventListener('error', (e) => {
