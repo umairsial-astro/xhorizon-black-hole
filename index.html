@@ -529,7 +529,7 @@ const renderer = new THREE.WebGLRenderer({ canvas, antialias:false, powerPrefere
 let DPR = Math.min(window.devicePixelRatio || 1, innerWidth<=760 ? 2.25 : 1.75, Math.sqrt(3200000 / Math.max(1,innerWidth*innerHeight)));
 const pixelScale = budget => Math.min(1, Math.sqrt(budget / (innerWidth*innerHeight))/DPR);
 // Keep the final composite and overlay sharp. Adapt only the costly geodesic pass.
-const rayFloor=()=>pixelScale(Math.min(isLowPower?255000:430000, Math.max(170000, innerWidth*innerHeight*.42)));
+const rayFloor=()=>pixelScale(Math.min(isLowPower?185000:360000, Math.max(155000, innerWidth*innerHeight*.38)));
 const rayCeiling=()=>pixelScale(isConstrainedDevice?1250000:2450000);
 let adaptiveScale = pixelScale(isConstrainedDevice?380000:760000);
 if (window.self !== window.top) {
@@ -571,6 +571,7 @@ uniform float uFrameDrag;
 uniform float uStars;
 uniform float uRings;
 uniform float uSteps;
+uniform float uFast;
 uniform float uHor;
 uniform float uMaxDt;
 uniform float uBound;
@@ -589,7 +590,7 @@ float vnoise(vec2 p){
 }
 float fbm(vec2 p){
   float v=0.0, a=0.5;
-  for(int i=0;i<6;i++){ v += a*vnoise(p); p *= 2.02; a *= 0.5; }
+  for(int i=0;i<6;i++){ if(uFast>0.5 && i>=4)break; v += a*vnoise(p); p *= 2.02; a *= 0.5; }
   return v;
 }
 
@@ -651,35 +652,19 @@ vec3 gravAccel(vec3 p, float h2){
 /* Infalling star: a Gaussian body on a plunging spiral. Along the radial axis it is stretched by
    the tidal factor st, across it is squeezed by 1/sqrt(st) (volume ~ conserved) -> spaghettification.
    Four time-lagged copies form the glowing debris stream that cools from white-blue to orange. */
+uniform vec4 trailPos[4];
+uniform vec4 trailAxis[4];
+uniform vec3 trailRGB[4];
+
 vec3 starGlow(vec3 p){
-  float T = 16.0;
-  float tt = iTime/T;
-  float idx = floor(tt);
-  float c0 = fract(tt);
-  float a0 = hash21(vec2(idx,3.1))*6.2831;
-  float inc = (hash21(vec2(idx,7.7))-0.5)*1.1;
-  vec3 acc = vec3(0.0);
+  vec3 acc=vec3(0.0);
   for(int j=0;j<4;j++){
-    float fj = float(j);
-    float c = c0 - fj*0.02;
-    if(c < 0.0) break;
-    float r = 15.0*exp(-2.708*pow(c,1.3));
-    if(r < uHor + 0.04) continue;
-    float phi = a0 + 5.0*c + 9.0*c*c*c;
-    vec3 P = r*vec3(cos(phi), sin(phi)*sin(inc), sin(phi)*cos(inc));
-    float st = 1.0 + 16.0*smoothstep(7.0,1.2,r);
-    vec3 d = p - P;
-    vec3 er = P/r;
-    float dr = dot(d,er);
-    vec3 tr = d - dr*er;
-    float R = 0.26;
-    float q = dot(tr,tr)*st/(R*R) + (dr*dr)/(R*R*st*st);
-    float dens = exp(-q);
-    float heat = smoothstep(8.0,1.5,r);
-    vec3 cc = mix(vec3(1.0,0.96,0.85), vec3(0.62,0.78,1.0), heat*0.8);
-    cc = mix(cc, vec3(1.0,0.42,0.12), fj/3.2*0.85);
-    float w = 1.0 - fj*0.2;
-    acc += cc*dens*w*(1.6 + heat*3.0);
+    vec3 delta=p-trailPos[j].xyz;
+    float st=trailPos[j].w;
+    float dr=dot(delta,trailAxis[j].xyz);
+    vec3 transverse=delta-dr*trailAxis[j].xyz;
+    float q=(dot(transverse,transverse)*st+dr*dr*trailAxis[j].w)*14.7928994;
+    if(q<12.0) acc+=trailRGB[j]*exp(-q);
   }
   return acc;
 }
@@ -705,7 +690,7 @@ void main(){
 
   bool captured = false;
   float minR = 999.0;
-  float tidalR = 15.0*exp(-2.708*pow(fract(iTime/16.0),1.3));
+  float tidalR = length(trailPos[0].xyz);
 
   for(int i=0;i<MAX_STEPS;i++){
     if(float(i) >= uSteps) break;
@@ -716,6 +701,7 @@ void main(){
 
     // Longer steps only where the field changes slowly.
     float dt = clamp(0.16*(r-0.6), 0.012, max(uMaxDt,0.085*r));
+    if(uFast>0.5 && r>3.5)dt*=mix(1.0,1.75,smoothstep(3.5,10.0,r));
     if(r > max(18.0,uDiskOuter+1.0) && dot(pos,vel)>0.0) break;
 
     vec3 a1 = gravAccel(pos, h2);
@@ -879,6 +865,25 @@ const uniforms = {
   uStars:{ value:1 }, uRings:{ value:0 }, uSteps:{ value:420 },
   uHor:{ value:1.0 }, uMaxDt:{ value:0.28 }, uBound:{ value:60 }, uTidal:{ value:1 }, uErgo:{ value:1 }, uFov:{ value:1.0 },
 };
+// These four trail poses are identical for every ray and every integration step.
+const trailPos=Array.from({length:4},()=>new THREE.Vector4());
+const trailAxis=Array.from({length:4},()=>new THREE.Vector4());
+const trailRGB=Array.from({length:4},()=>new THREE.Vector3());
+Object.assign(uniforms,{trailPos:{value:trailPos},trailAxis:{value:trailAxis},trailRGB:{value:trailRGB},uFast:{value:0}});
+function updateTrail(t){
+  const fract=x=>x-Math.floor(x), cycle=t/16, idx=Math.floor(cycle);
+  function hash(y){let a=fract(idx*123.34),b=fract(y*345.45);const k=a*(a+34.345)+b*(b+34.345);return fract((a+k)*(b+k));}
+  const phase=hash(3.1)*2*Math.PI, inc=(hash(7.7)-.5)*1.1;
+  const smooth=x=>{x=Math.max(0,Math.min(1,x));return x*x*(3-2*x)};
+  for(let j=0;j<4;j++){
+    const c=fract(cycle)-j*.02, r=15*Math.exp(-2.708*Math.pow(Math.max(0,c),1.3));
+    const phi=phase+5*c+9*c*c*c, x=Math.cos(phi),y=Math.sin(phi)*Math.sin(inc),z=Math.sin(phi)*Math.cos(inc);
+    const st=1+16*smooth((7-r)/5.8),heat=smooth((8-r)/6.5),mix=j/3.2*.85;
+    trailPos[j].set(r*x,r*y,r*z,st);trailAxis[j].set(x,y,z,1/(st*st));
+    const factor=c<0||r<uniforms.uHor.value+.04?0:(1-j*.2)*(1.6+heat*3);
+    trailRGB[j].set((1-.38*heat*.8)*(1-mix)+mix,(.96-.18*heat*.8)*(1-mix)+.42*mix,(.85+.15*heat*.8)*(1-mix)+.12*mix).multiplyScalar(factor);
+  }
+}
 const mainMaterial = new THREE.ShaderMaterial({ uniforms, vertexShader:commonVertex, fragmentShader:mainFragment });
 
 const brightUniforms = { uTex:{ value:null }, uThreshold:{ value:0.62 } };
@@ -2442,7 +2447,7 @@ tgBtn.addEventListener('click', () => setMode(mode==='tg' ? 'lab' : 'tg'));
    ANIMATE
    ========================================================================= */
 let lastT = 0, obsTick = 0, simTime = 0;
-let perfFrames = 0, perfLast = performance.now(), lastScaleChange = 0;
+let perfFrames = 0, perfLast = 0, lastScaleChange = 0;
 let animationQueued = false, hadFx=false, inView=true;
 new IntersectionObserver(([e])=>{inView=e.isIntersecting;if(inView)queueAnimate()}).observe(canvas);
 function queueAnimate(){ if(animationQueued) return; animationQueued=true; requestAnimationFrame(() => { animationQueued=false; animate(); }); }
@@ -2452,6 +2457,7 @@ function animate(){
   if(document.hidden || !inView || renderer.getContext().isContextLost()) return;
   simTime += dt * simSpeed;
   uniforms.iTime.value = simTime;
+  if(!perfLast)perfLast=performance.now();
   perfFrames++;
 
   const tg = mode==='tg';
@@ -2478,20 +2484,22 @@ function animate(){
     stepObjs(dt);
     obsTick += dt; if(obsTick > .2){ obsTick = 0; if(selected) renderObs(false); }
   }
+  if(uniforms.uTidal.value)updateTrail(simTime);
   renderFrame();
   window.__hznFrame = true;
   render3D(simTime, tg);
   if(tg || hadFx) drawFx(simTime); hadFx=tg;
   const now = performance.now();
-  if(now - perfLast > 1250){
+  if(perfFrames>=3 && now - perfLast > 1250){
     const fps = perfFrames / Math.max(.001, (now-perfLast)/1000);
+    if(fps<20)uniforms.uFast.value=1;else if(fps>42)uniforms.uFast.value=0;
     const desired = fps < 26 ? Math.max(rayFloor(),adaptiveScale*Math.max(.72,Math.sqrt(fps/32))) :
         fps > 43 ? Math.min(rayCeiling(),adaptiveScale*1.16) : adaptiveScale;
     if(Math.abs(desired-adaptiveScale) > .012 && now-lastScaleChange > 1800){
       adaptiveScale=desired;
       buildTargets(); lastScaleChange=now;
     }
-    const status = $('hznRuntime'); if(status) status.textContent = `GPU LIVE · ${Math.round(fps)} FPS · ${Math.round(DPR*100)/100}× DPR · ${rtScene.width}×${rtScene.height} RAYS · ${Math.round(uniforms.uSteps.value)} RAY STEPS · ${computeConnected?'REMOTE CONNECTED':'REMOTE OFFLINE'}`;
+    const status = $('hznRuntime'); if(status) status.textContent = `GPU LIVE · ${Math.round(fps)} FPS · ${Math.round(DPR*100)/100}× DPR · ${uniforms.uFast.value?"ECO · ":""}${rtScene.width}×${rtScene.height} RAYS · ${Math.round(uniforms.uSteps.value)} RAY STEPS · ${computeConnected?'REMOTE CONNECTED':'REMOTE OFFLINE'}`;
     perfFrames=0; perfLast=now;
   }
   queueAnimate();
