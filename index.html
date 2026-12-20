@@ -29,6 +29,8 @@
   /* ---------- brand (logo + title) ---------- */
   .hzn-brand{ position:absolute; top:calc(12px + env(safe-area-inset-top,0px)); left:calc(16px + env(safe-area-inset-left,0px)); z-index:32;
     display:flex; align-items:center; gap:12px; height:40px; pointer-events:none; animation:hzn-fade-in .9s ease both; }
+  .hzn-root.hzn-budget :is(.hzn-btn,.hzn-panel,.hzn-sheet,.hzn-tginfo,.hzn-ctl,#hznRuntime){backdrop-filter:none!important;-webkit-backdrop-filter:none!important}
+  .hzn-root.hzn-budget .hzn-panel{background:rgba(11,11,15,.96)}
   .hzn-logo{ height:34px; width:auto; max-width:none; display:block; object-fit:contain; }
   .hzn-tshort{ display:none; }
   .hzn-brand-title{ font-family:var(--hzn-display); font-size:15px; font-weight:600; letter-spacing:.04em; white-space:nowrap; }
@@ -588,7 +590,9 @@ float vnoise(vec2 p){
   float a = hash21(i), b = hash21(i+vec2(1.0,0.0)), c = hash21(i+vec2(0.0,1.0)), d = hash21(i+vec2(1.0,1.0));
   return mix(mix(a,b,u.x), mix(c,d,u.x), u.y);
 }
+uniform sampler2D uNoise;
 float fbm(vec2 p){
+  if(uFast>.5){vec2 q=(p+0.5)/256.0;return dot(vec3(texture2D(uNoise,q).r,texture2D(uNoise,2.02*q).r,texture2D(uNoise,4.08*q).r),vec3(.56,.28,.14));}
   float v=0.0, a=0.5;
   for(int i=0;i<6;i++){ if(uFast>0.5 && i>=4)break; v += a*vnoise(p); p *= 2.02; a *= 0.5; }
   return v;
@@ -926,6 +930,14 @@ function refreshPaths(){
   }
   pathTex.needsUpdate=true;
 }
+// Tileable turbulence map for the low-power path; generated only once.
+const noiseSize=256,noisePixels=new Uint8Array(noiseSize*noiseSize);
+let randSeed=19417;
+for(let i=0;i<noisePixels.length;i++){randSeed=(Math.imul(randSeed,1664525)+1013904223)>>>0;noisePixels[i]=randSeed>>>24;}
+const noiseTex=new THREE.DataTexture(noisePixels,noiseSize,noiseSize,THREE.RedFormat);
+noiseTex.magFilter=noiseTex.minFilter=THREE.LinearFilter;
+noiseTex.wrapS=noiseTex.wrapT=THREE.RepeatWrapping;noiseTex.needsUpdate=true;
+uniforms.uNoise={value:noiseTex};
 const orbitFragment = `
 precision highp float;
 varying vec2 vUv;
@@ -966,7 +978,9 @@ float vnoise(vec2 p){
   float a = hash21(i), b = hash21(i+vec2(1.0,0.0)), c = hash21(i+vec2(0.0,1.0)), d = hash21(i+vec2(1.0,1.0));
   return mix(mix(a,b,u.x), mix(c,d,u.x), u.y);
 }
+uniform sampler2D uNoise;
 float fbm(vec2 p){
+  if(uFast>.5){vec2 q=(p+0.5)/256.0;return dot(vec3(texture2D(uNoise,q).r,texture2D(uNoise,2.02*q).r,texture2D(uNoise,4.08*q).r),vec3(.56,.28,.14));}
   float v=0.0, a=0.5;
   for(int i=0;i<6;i++){ if(uFast>0.5 && i>=4)break; v += a*vnoise(p); p *= 2.02; a *= 0.5; }
   return v;
@@ -1177,7 +1191,8 @@ function buildTargets(){
   const h = Math.max(2, Math.floor(window.innerHeight*DPR*adaptiveScale));
   compUniforms.uRayPixel.value.set(1/w,1/h);
   if(rtScene) rtScene.setSize(w,h); else rtScene = new THREE.WebGLRenderTarget(w, h, rtOpts);
-  const bw = Math.max(2, Math.floor(w/3)), bh = Math.max(2, Math.floor(h/3));
+  const divisor=uniforms.uFast.value?4:3;
+  const bw = Math.max(2, Math.floor(w/divisor)), bh = Math.max(2, Math.floor(h/divisor));
   if(rtA) rtA.setSize(bw,bh); else rtA = new THREE.WebGLRenderTarget(bw, bh, rtOpts);
   if(rtB) rtB.setSize(bw,bh); else rtB = new THREE.WebGLRenderTarget(bw, bh, rtOpts);
   blurUniforms.uTexel.value.set(1/bw, 1/bh);
@@ -2773,6 +2788,7 @@ function animate(){
   if(perfFrames>=3 && now - perfLast > 1250){
     const fps = perfFrames / Math.max(.001, (now-perfLast)/1000);
     if(fps<20)uniforms.uFast.value=1;else if(fps>48 && Math.abs(uniforms.uSpin.value)>.0001)uniforms.uFast.value=0;
+    root.classList.toggle('hzn-budget',uniforms.uFast.value===1);
     const desired = fps < 26 ? Math.max(rayFloor(),adaptiveScale*Math.max(.72,Math.sqrt(fps/32))) :
         fps > 43 ? Math.min(rayCeiling(),adaptiveScale*1.16) : adaptiveScale;
     if(Math.abs(desired-adaptiveScale) > .012 && now-lastScaleChange > 1800){
