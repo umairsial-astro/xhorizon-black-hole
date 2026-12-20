@@ -1772,13 +1772,13 @@ function initEject(o, kind){
 function dropObject(type, d, ang){
   const p = proto[type];
   const o = Object.assign({}, p, { id:nextId++, d, ang, age:0, dis:0, trail:[], trailT:0, clock:0, frag:null, born:performance.now()/1000 });
-  objs.push(o); initSim(o); build3D(o);
+  objs.push(o); initSim(o); build3D(o);tgStats.reset();
   if(objs.length > 14){ const old = objs.shift(); dispose3D(old); if(selected===old) closeObs(); }
   selectObject(o);
 }
 function selectObject(o){ selected = o; renderObs(true); }
 function closeObs(){ selected = null; OBS.classList.remove('is-open'); }
-function removeObject(o){ dispose3D(o); objs = objs.filter(x => x!==o); if(selected===o) closeObs(); }
+function removeObject(o){ tgStats.reset();dispose3D(o); objs = objs.filter(x => x!==o); if(selected===o) closeObs(); }
 
 function pickObject(px,py){
   let best = null, bd = 34;
@@ -2390,12 +2390,12 @@ function sync3D(o,t){
 }
 /* debris cloud (all objects) as one additive point cloud */
 const DMAX = 14000, dP = new Float32Array(DMAX*3), dC = new Float32Array(DMAX*3), dS = new Float32Array(DMAX), dA = new Float32Array(DMAX);
-let dgeo = null;
+let dgeo = null, debrisLayer=null;
 if(scene3){
   dgeo = new THREE.BufferGeometry();
   dgeo.setAttribute('position', new THREE.BufferAttribute(dP,3)); dgeo.setAttribute('aColor', new THREE.BufferAttribute(dC,3));
   dgeo.setAttribute('aSize', new THREE.BufferAttribute(dS,1)); dgeo.setAttribute('aAlpha', new THREE.BufferAttribute(dA,1));
-  const dm = mkPts(), dpts = new THREE.Points(dgeo,dm); dpts.frustumCulled = false; dpts.renderOrder = 5; scene3.add(dpts);
+  const dm = mkPts(), dpts = new THREE.Points(dgeo,dm); dpts.frustumCulled = false; dpts.renderOrder = 5; scene3.add(dpts);debrisLayer=dpts;
 }
 function fillDebris(){
   if(!dgeo) return; let n = 0;
@@ -2499,7 +2499,10 @@ function fillDebris(){
     }
   }
   dgeo.setDrawRange(0,n);
-  for(const k of ['position','aColor','aSize','aAlpha']) dgeo.attributes[k].needsUpdate = true;
+  debrisLayer.visible=n>0;
+  if(n)for(const k of ['position','aColor','aSize','aAlpha']){
+    const attr=dgeo.attributes[k];attr.clearUpdateRanges();attr.addUpdateRange(0,n*attr.itemSize);attr.needsUpdate=true;
+  }
 }
 const CH_VS = LENS_GLSL + `
 attribute vec3 aCol; attribute float aEm; attribute float aHeat;
@@ -2560,16 +2563,22 @@ function fillChunks(){
       n++;
     }
   }
-  chunkMesh.count = n; chunkMesh.instanceMatrix.needsUpdate = true; A.aCol.needsUpdate = true; A.aEm.needsUpdate = true; A.aHeat.needsUpdate = true;
+  chunkMesh.count=n;chunkMesh.visible=n>0;
+  if(n)for(const a of [chunkMesh.instanceMatrix,A.aCol,A.aEm,A.aHeat]){
+    a.clearUpdateRanges();a.addUpdateRange(0,n*a.itemSize);a.needsUpdate=true;
+  }
 }
 function render3D(t,tg){
   if(!r3) return;
   if(!tg){ if(r3Shown){ r3.clear(); r3Shown = false; } return; }
-  r3Shown = true;
   cam3.position.copy(cpv); cam3.up.set(0,1,0); cam3.lookAt(0,0,0); cam3.updateMatrixWorld(true);
   U3.uBH.value.set(0,0,0).applyMatrix4(cam3.matrixWorldInverse);
   for(const o of objs) sync3D(o,t);
   fillDebris(); fillChunks();
+  if(!objs.length&&!debrisLayer.visible&&!chunkMesh.visible){
+    if(r3Shown)r3.clear();r3Shown=false;return;
+  }
+  r3Shown=true;
   r3.clear(true,true,true);
   U3.uImage.value = 1; r3.render(scene3,cam3);
   U3.uImage.value = -1; r3.render(scene3,cam3);
@@ -2579,7 +2588,7 @@ function setupCtl(){
   const c = $('hznCtl');
   c.addEventListener('click', e => {
     const b = e.target.closest('button'); if(!b) return;
-    if(b.dataset.sp !== undefined){ simSpeed = parseFloat(b.dataset.sp); c.querySelectorAll('[data-sp]').forEach(x => x.classList.toggle('is-on', x===b)); }
+    if(b.dataset.sp !== undefined){ simSpeed = parseFloat(b.dataset.sp);tgStats.reset(); c.querySelectorAll('[data-sp]').forEach(x => x.classList.toggle('is-on', x===b)); }
     if(b.dataset.orb){ orbitMode = b.dataset.orb; c.querySelectorAll('[data-orb]').forEach(x => x.classList.toggle('is-on', x===b)); }
     if(b.dataset.ev !== undefined){ mergeEvolve = b.dataset.ev==='1'; c.querySelectorAll('[data-ev]').forEach(x => x.classList.toggle('is-on', x===b)); }
     if(b.dataset.jet !== undefined){ jetOn = b.dataset.jet==='1'; c.querySelectorAll('[data-jet]').forEach(x => x.classList.toggle('is-on', x===b)); }
@@ -2656,7 +2665,11 @@ function drawRings(){
     if(lab){ fctx.font = '9px "IBM Plex Mono", monospace'; fctx.fillStyle = 'rgba(255,255,255,.35)'; fctx.textBaseline='middle'; fctx.fillText(R+' r_s', lab.x+4, lab.y); }
   }
 }
+let staticRings='';
 function drawFx(t){
+  const key=mode==='tg'&&!objs.length&&!flares.length&&!drag?[FW,FH,FDPR,curDist,curH,TGV.angle].join(':'):'';
+  if(key&&key===staticRings)return;
+  staticRings=key;
   fctx.clearRect(0,0,FW,FH);
   if(mode!=='tg') return;
   drawRings();
@@ -2771,6 +2784,8 @@ function setMode(m){
   const t = clock.getElapsedTime(), auto = reducedMotion ? 0 : t*0.03;
   if(m==='tg'){ TGV.angle = auto + dragAngle; if(innerWidth<=860) openPanel(false); hint.textContent = innerWidth<=640 ? 'Drag objects up onto the field · tap one to analyse' : 'Drag an object onto the field · tap an object to analyse · scroll to zoom'; }
   else { dragAngle = TGV.angle - auto; closeObs(); EDIT.classList.remove('is-open'); hint.textContent = 'Drag to orbit · Scroll to zoom'; drag = null; GHOST.style.display = 'none'; }
+  tgStats.reset();
+  if(m==='tg'){curDist=TGV.dist;curH=TGV.h;}
   mode = m;queueAnimate(); root.classList.toggle('is-tg', m==='tg'); tgBtn.classList.toggle('is-on', m==='tg');
   $('hznTGlbl').textContent = m==='tg' ? 'Back to lab' : 'Testing ground';
 }
@@ -3140,17 +3155,22 @@ function layout(w,h){
  spans=new Int32Array(h*2);
  slices=new Int32Array((cols-1)*(rows-1)*2);
 }
-function node(i,sx,sy){
+function node(i,sx,sy,mesh=null,precise=false){
+ if(!mesh)throw Error("Missing projection grid");
  const s=params.s, rr=sqrt(sx*sx+sy*sy)||1e-9;
  const z=min(1534.999999,max(0,rr/pitch-.5)),c=z|0,k=c*4,f=z-c;
  if(paths[k+3]<0){mesh[i+3]=-1;return}
  const tx=-dy*sy/rr,ty=dx*sy/rr,tz=sx/rr;
+ let band=0;
+ if(!precise&&!params.ground){
  const ax=paths[k]+(paths[k+4]-paths[k])*f,ay=paths[k+1]+(paths[k+5]-paths[k+1])*f;
  const vx=ax*dx+ay*tx,vy=ax*dy+ay*ty,vz=ay*tz;
  mesh[i]=atan2(vz,vx)*4096/TAU+4096;
  mesh[i+1]=1023.5+Math.asin(max(-1,min(1,vy)))*2047/PI;
- const band=exp(-26*(.25*vx+.92*vy+.3*vz)**2);
- const hit=(atan2(-dy,ty)+PI)%PI;
+ band=exp(-26*(.25*vx+.92*vy+.3*vz)**2);
+ }
+ const tilt=abs(dy)<.001?(dy<0?-.001:.001):dy;
+ const hit=(atan2(-tilt,ty)+PI)%PI;
  let tr=1,light=0;
  for(let n=0;n<2;n++){
    const a=hit+n*PI,r0=radius(k,a),r1=radius(k+4,a);
@@ -3171,14 +3191,14 @@ function node(i,sx,sy){
    tr*=1-.9*dens;light+=max(0,power*.09-.35);
  }
  const glow=smooth((1.5-paths[k+2])/.48);
- mesh[i+2]=(1+band*(6+3*sin(11*vx+vy*4))+230*glow*glow)*tr;
+ mesh[i+2]=((params.ground?0:1+band*7.5)+230*glow*glow)*tr;
  mesh[i+3]=light;
 }
 function build(){
  const size=cols*rows, q=mesh;
  mesh.fill(0);
  for(let y=0,i=0;y<rows;y++)for(let x=0;x<cols;x++,i+=stride)
-   node(i,x*tile+.5-W*.5,H*.5-(y*tile+.5));
+   node(i,x*tile+.5-W*.5,H*.5-(y*tile+.5),mesh);
  for(let y=0;y<H;y++){
    const v=H/2-y-.5,a=sqrt(max(0,shadow*shadow-v*v));
    spans[2*y]=Math.round(W*.5-a);spans[2*y+1]=Math.round(W*.5+a);
@@ -3279,15 +3299,71 @@ function diskPass(out,time,phase){
     }
  }
 }
+// Cache individual disk intersections at native pixel centres for distant
+// views. A thin disk or secondary image may pass between mesh vertices.
+let fine=new F(0),fineN=0,box=null;
+function detail(){
+ const {s,ground}=params;
+ const ring=shadow*(s.diskOuter+3)/4.25;
+ const extent=min(Math.ceil(sqrt(W*W+H*H)/2),Math.ceil(ring*1.4)+32);
+ const x0=max(0,(W/2-extent)|0),x1=min(W,Math.ceil(W/2+extent));
+ const y0=max(0,(H/2-extent)|0),y1=min(H,Math.ceil(H/2+extent));
+ box=ground?[x0,y0,x1-x0,y1-y0]:null;
+ fineN=0;
+ if(!fine.length)fine=new F(8192*8);
+ if(!params.exact||(!ground&&params.d*params.fov<31))return;
+ const tmp=new F(20);
+ // Refine only tiles whose rays can meet the disk. Include a margin for
+ // thin silhouettes and near-horizontal crossings at low inclination.
+ const limit=Math.ceil(1.32*ring+tile*2);
+ for(let y=y0;y<y1;y++){
+   const sy=H*.5-y-.5;
+   if(abs(sy)>limit)continue;
+   const sy2=sy*sy;
+   for(let x=x0;x<x1;x++){
+     const sx=x+.5-W*.5;
+     if(sx*sx+sy2>limit*limit||sx*sx+sy2<shadow*shadow)continue;
+     const rr=sqrt(sx*sx+sy2),col=min(1534,max(0,rr/pitch-.5|0));
+     if(paths[col*4+2]>s.diskOuter+1)continue;
+     tmp[10]=tmp[18]=0;
+     node(0,sx,sy,tmp,true);
+     for(let j=4;j<20;j+=8){
+       if(!tmp[j+6]||(!tmp[j+3]&&!s.rings))continue;
+       if(fineN+8>fine.length){const p=new F(fine.length*2);p.set(fine);fine=p}
+       fine[fineN++]=y*W+x;
+       for(let n=0;n<7;n++)fine[fineN++]=tmp[j+n];
+     }
+   }
+ }
+}
+function paintDetail(out,t,phase){
+ const p=fine;
+ for(let i=0;i<fineN;i+=8){
+    const at=p[i],u=p[i+1]+phase+t*p[i+3],x=u|0,row=(p[i+2]&511)<<11;
+    const b=grain[row|(x&2047)],l=b+(grain[row|((x+1)&2047)]-b)*(u-x);
+    const prev=out[at];
+    let r=(prev&255)+tone[min(65535,l*p[i+4]|0)],g=((prev>>>8)&255)+tone[min(65535,l*p[i+5]|0)],bl=((prev>>>16)&255)+tone[min(65535,l*p[i+6]|0)];
+    if(params.s.rings){
+       const a=smooth(1-abs(p[i+7]-1.5)/.03),h=smooth(1-abs(p[i+7]-3)/.03);
+       r+=255*(.45*a+h);g+=255*(.9*a+.85*h);bl+=255*(a+.3*h);
+    }
+    out[at]=color(min(255,r)|0,min(255,g)|0,min(255,bl)|0);
+ }
+}
+
 function render(t,a){
  const off=(a*4096/TAU+409600)|0,stars=params.s.stars;
- if(!stars){for(let i=0;i<N;i++)pixels[i]=white[projection[i]>>>24]}
+ if(box){
+    const [x,y,w,h]=box;
+    for(let j=y;j<y+h;j++)for(let i=j*W+x,e=i+w;i<e;i++)pixels[i]=white[projection[i]>>>24];
+ }else if(!stars){for(let i=0;i<N;i++)pixels[i]=white[projection[i]>>>24]}
  else for(let i=0;i<N;i++){
    const p=projection[i];
    pixels[i]=white[(p>>>24)+sky[(p&8384512)|((p+off)&4095)]];
  }
- diskPass(pixels,t,a*2048/TAU+204800);
- updateTrail(t);tide(pixels,a,trail);
+ if(fineN)paintDetail(pixels,t,a*2048/TAU+204800);
+ else diskPass(pixels,t,a*2048/TAU+204800);
+ if(params.s.tidal){updateTrail(t);tide(pixels,a,trail)}
 }
 // A broad tidal image can cover many of the same pixels on adjacent rays.
 // Sample its smooth intensity field in polar coordinates, then composite once.
@@ -3400,7 +3476,7 @@ let surface,ctx,image,view,busy=false,meshWorker,sent=null,saved=null,currentKey
 let on=false,scheduled=false,previous=0,rotation=0,angular=0,time=0,shown=0,first=0,painted=false;
 let times=[],peak=0,motionPeak=0,revision=0,movedAt=0,delay=0,config=0,version=-1;
 function giveBack(m){
- const list=[m.mesh,m.paths,m.spans,m.slices,m.projection].map(t=>t.buffer);
+ const list=[m.mesh,m.paths,m.spans,m.slices,m.projection,m.fine].map(t=>t.buffer);
  return list;
 }
 function geometry(m){
@@ -3408,13 +3484,21 @@ function geometry(m){
  const {w,h,d,hgt,fov}=params,dist=Math.hypot(d,hgt);
  if(m.buffers){
    const b=m.buffers;
-   mesh=b.mesh;paths=b.paths;spans=b.spans;slices=b.slices;projection=b.projection;
+   mesh=b.mesh;paths=b.paths;spans=b.spans;slices=b.slices;projection=b.projection;fine=b.fine;
  }
  if(!paths.length)paths=new F(1536*193*4);
  if(W!==w||H!==h||mesh.length!==(Math.ceil(w/tile)+1)*(Math.ceil(h/tile)+1)*stride||projection.length!==w*h)layout(w,h);
  dx=d/dist;dy=hgt/dist;scale=H*1.5/fov;maxSlope=pitch*1536/scale;
- rays(dist);build();skyPass(projection,0);
- const result={mesh,paths,spans,slices,projection,used,shadow,dx,dy,v:params};
+ rays(dist);build();detail();
+ if(params.ground){
+   const [x,y,w,h]=box;
+   for(let j=y;j<y+h;j++)for(let i=x;i<x+w;i++){
+     const a=(j/tile|0)*cols+(i/tile|0),u=(i%tile)/tile,v=(j%tile)/tile;
+     const p=halo[a]*(1-u)+halo[a+1]*u,q=halo[a+cols]*(1-u)+halo[a+cols+1]*u;
+     projection[j*W+i]=(params.s.bloom&&(i<spans[j*2]||i>=spans[j*2+1])?min(255,(p+(q-p)*v)*params.s.bloomStrength):0)<<24;
+   }
+ }else skyPass(projection,0);
+ const result={mesh,paths,spans,slices,projection,fine,fineN,box,used,shadow,dx,dy,v:params};
  self.postMessage(result,giveBack(result));
 }
 function move(a,b,k){const q=a+(b-a)*k;return abs(q-b)<.002?b:q}
@@ -3422,13 +3506,14 @@ function project(now){
  if(!view||!on||busy)return;
  if(version===config&&sent.d===view.d&&sent.hgt===view.hgt)return;
  const dt=stageTime&&now-stageTime<120?min(.072,(now-stageTime)*.001):.030,k=1-exp(-22*dt);
- const d=sent?move(sent.d,view.d,k):view.d,hgt=sent?move(sent.hgt,view.hgt,k):view.hgt;
- version=config;sent={...view,d,hgt};busy=true;stageTime=now;
+ const d=view.ground||!sent?view.d:move(sent.d,view.d,k),hgt=view.ground||!sent?view.hgt:move(sent.hgt,view.hgt,k);
+ version=config;sent={...view,d,hgt,exact:d===view.d&&hgt===view.hgt};busy=true;stageTime=now;
  meshWorker.postMessage({v:sent,buffers:saved},saved?giveBack(saved):[]);saved=null;
 }
 function receive({data:m}){
  busy=false;
- if(params)saved={mesh,paths,spans,slices,projection};
+ if(params)saved={mesh,paths,spans,slices,projection,fine};
+ if(m.v.ground&&(!params?.ground||params.w!==m.v.w||params.h!==m.v.h||box?.join()!==m.box?.join()))ctx.clearRect(0,0,surface.width,surface.height);
  params=m.v;
  if(params.w!==W||params.h!==H){
    W=params.w;H=params.h;N=W*H;
@@ -3436,7 +3521,7 @@ function receive({data:m}){
    image=ctx.createImageData(W,H);pixels=new U(image.data.buffer);
    cols=Math.ceil(W/tile)+1;rows=Math.ceil(H/tile)+1;pitch=sqrt(W*W+H*H)/3072;
  }
- ({mesh,paths,spans,slices,projection,used,shadow,dx,dy}=m);
+ ({mesh,paths,spans,slices,projection,fine,fineN,box,used,shadow,dx,dy}=m);
  if(!on)return;
  const now=performance.now();if(painted)delay=max(delay,now-stageTime);
  project(now);queue();
@@ -3448,7 +3533,7 @@ function frame(){
  previous=now;time+=dt*view.speed;angular+=dt*view.rate;
  rotation=move(rotation,view.rot,1-exp(-dt*25));
  const a=rotation+angular;
- render(time,a);ctx.putImageData(image,0,0);
+ render(time,a);if(box)ctx.putImageData(image,0,0,...box);else ctx.putImageData(image,0,0);
  if(!painted){self.postMessage({painted:true});painted=true}
  const end=performance.now();
  if(shown){const gap=end-shown;times.push(gap);peak=max(peak,gap);if(now-movedAt<650||busy)motionPeak=max(motionPeak,gap)}
@@ -3456,7 +3541,7 @@ function frame(){
  if(!first)first=end;
  if(end-first>=2000){
    times.sort((a,b)=>a-b);
-   self.postMessage({clock:time,fps:times.length*1000/(end-first),p95:times[floor(.95*times.length)],peak,motionPeak,rev:revision,d:params.d,hgt:params.hgt,rot:rotation,spin:0,delay});
+   self.postMessage({ground:params.ground,clock:time,fps:times.length*1000/(end-first),p95:times[floor(.95*times.length)],peak,motionPeak,rev:revision,d:params.d,hgt:params.hgt,rot:rotation,spin:0,delay});
    times=[];peak=motionPeak=delay=0;first=end;
  }
  queue();
@@ -3474,7 +3559,8 @@ self.onmessage=({data:m})=>{
  if(m.pause){on=false;painted=false;first=shown=previous=stageTime=0;times=[];delay=peak=motionPeak=0;return}
  const v=m.view;
  if(!on){time=v.t;rotation=v.rot;angular=v.auto;previous=0}
- const key=[v.w,v.h,JSON.stringify(v.s),v.kelvin,v.fov,v.horizon].join('/');
+ if(view&&v.ground!==view.ground){sent=null;angular=v.auto;rotation=v.rot;first=shown=0;times=[]}
+ const key=[v.ground,v.w,v.h,JSON.stringify(v.s),v.kelvin,v.fov,v.horizon].join('/');
  if(key!==currentKey){currentKey=key;config++;}
  view=v;on=true;revision++;movedAt=performance.now();project(movedAt);queue();
 };
@@ -3515,6 +3601,8 @@ const cachedLab=(()=>{
       if(source!==worker)return;
       if(data.failure){abort({message:data.failure});return;}
       if(!active||broken||document.hidden||!inView)return;
+      if(mode==='tg'&&data.fps){tgStats.disk=data.fps;return}
+      if(data.ground&&mode!=='tg')return;
       if(Number.isFinite(data.clock))simTime=data.clock;
       if(data.painted){
         stage.style.display='block';canvas.style.opacity='0';window.__hznFrame=true;
@@ -3532,17 +3620,17 @@ const cachedLab=(()=>{
     worker.postMessage(soft?{stage:screen}:{stage:screen,paths:pathFragment,orbit:workerOrbit,full:mainFragment,bright:brightFragment,blur:blurFragment,finish:compositeFragment,noise:noisePixels},[screen]);
   }
   function schedule(t,angle,tg){
-    if(broken||!canvas.transferControlToOffscreen||!window.Worker||tg||uniforms.uRemoteKerrActive.value){
+    if(broken||!canvas.transferControlToOffscreen||!window.Worker||uniforms.uRemoteKerrActive.value){
       if(active){hide();perfLast=0;perfFrames=0;}return false;
     }
     try{
-      select(preferCPU&&Math.abs(state.spin)<.0001);
+      select((tg||preferCPU)&&Math.abs(state.spin)<.0001);
       const w=canvas.width,h=canvas.height;
       lastAngle=angle-dragAngle;
-      const sig=[w,h,dragHeight,dragAngle,simSpeed,state.obsDistance,JSON.stringify(state),uniforms.uFov.value,uniforms.uHor.value,uniforms.uBaseKelvin.value].join(':');
+      const sig=[w,h,tg,tg?curDist:0,tg?curH:dragHeight,tg?angle:dragAngle,simSpeed,state.obsDistance,JSON.stringify(state),uniforms.uFov.value,uniforms.uHor.value,uniforms.uBaseKelvin.value].join(':');
       if(sig!==signature||!active){
         signature=sig;active=true;
-        worker.postMessage({view:{w,h,t,auto:lastAngle,rot:dragAngle,rate:reducedMotion?0:.03,speed:simSpeed,s:{...state},d:state.obsDistance,hgt:dragHeight,fov:uniforms.uFov.value,horizon:uniforms.uHor.value,kelvin:uniforms.uBaseKelvin.value}});
+        worker.postMessage({view:{w,h,t,ground:tg,auto:tg?0:lastAngle,rot:tg?angle:dragAngle,rate:tg||reducedMotion?0:.03,speed:simSpeed,s:tg?{...state,tidal:false,stars:false}:{...state},d:tg?curDist:state.obsDistance,hgt:tg?curH:dragHeight,fov:uniforms.uFov.value,horizon:uniforms.uHor.value,kelvin:uniforms.uBaseKelvin.value}});
       }
       return true;
     }catch(err){abort(err);return false;}
@@ -3551,6 +3639,27 @@ const cachedLab=(()=>{
     if(active&&!document.hidden&&inView&&mode==='lab')schedule(simTime,dragAngle+(reducedMotion?0:clock.getElapsedTime()*.03),false);
   }};
 })();
+
+// Time the object loop independently of the accretion disk. Count a frame only
+// after both lensed object passes and the matching overlay have been submitted.
+const tgStats={
+ disk:0,log:[],reset(){this.start=this.last=this.frames=this.gpu=this.overlay=0;this.gaps=[]},
+ frame(begin,split,end){
+   if(!this.start){this.start=this.last=end;return}
+   this.gaps.push(end-this.last);this.last=end;this.frames++;this.gpu+=split-begin;this.overlay+=end-split;
+   const elapsed=end-this.start;
+   if(elapsed<2000)return;
+   const hz=this.frames*1000/elapsed;
+   this.gaps.sort((a,b)=>a-b);
+   const ids=objs.map(o=>o.type).join('+')||'empty';
+   const label=$('hznRuntime');
+   this.log.push(ids+' '+hz.toFixed(1)+'fps p95 '+Math.round(this.gaps[Math.floor(this.frames*.95)])+'ms render '+(this.gpu/this.frames).toFixed(1)+'ms fx '+(this.overlay/this.frames).toFixed(1)+'ms disk '+this.disk.toFixed(1)+'fps · '+simSpeed+'x');
+   if(this.log.length>9)this.log.shift();
+   label.title=this.log.join(' | ');
+   label.textContent='TESTING GROUND · '+hz.toFixed(1)+' FPS · '+objs.length+' OBJECT'+(objs.length===1?'':'S')+' · '+canvas.width+'×'+canvas.height;
+   this.reset();
+ }
+};
 
 let lastT = 0, obsTick = 0, simTime = 0;
 let perfFrames = 0, perfLast = 0, lastScaleChange = 0;
@@ -3567,8 +3676,9 @@ function animate(){
   perfFrames++;
 
   const tg = mode==='tg';
+  uniforms.uStars.value=(!tg&&state.stars)?1:0;
   const tDist = tg ? TGV.dist : state.obsDistance, tH = tg ? TGV.h : dragHeight;
-  const k = Math.min(1, dt*3.2);
+  const k = tg?1-Math.exp(-dt*17):Math.min(1, dt*3.2);
   curDist += (tDist-curDist)*k; curH += (tH-curH)*k;
   if(Math.abs(curDist-tDist)<.002)curDist=tDist;
   if(Math.abs(curH-tH)<.002)curH=tH;
@@ -3589,11 +3699,15 @@ function animate(){
   uniforms.uTidal.value = (state.tidal && !tg && camR < 70) ? 1 : 0;
 
   if(tg){
-    stepObjs(dt);
+    if(simSpeed)stepObjs(dt);
     obsTick += dt; if(obsTick > .2){ obsTick = 0; if(selected) renderObs(false); }
   }
   if(cachedLab.schedule(simTime,angle,tg)){
-    if(hadFx){render3D(simTime,false);drawFx(simTime);hadFx=false;}
+    if(tg){
+      const tick=performance.now();
+      render3D(simTime,true);const split=performance.now();drawFx(simTime);hadFx=true;
+      tgStats.frame(tick,split,performance.now());queueAnimate();
+    }else if(hadFx){render3D(simTime,false);drawFx(simTime);hadFx=false;}
     return;
   }
   if(uniforms.uTidal.value)updateTrail(simTime);
@@ -3647,7 +3761,7 @@ canvas.addEventListener('webglcontextrestored', () => {
   }
 });
 document.addEventListener('visibilitychange', () => {
-  cachedLab.reset();lastT = clock.getElapsedTime(); perfLast = performance.now(); perfFrames = 0;
+  tgStats.reset();cachedLab.reset();lastT = clock.getElapsedTime(); perfLast = performance.now(); perfFrames = 0;
   if(!document.hidden) queueAnimate();
 });
 window.addEventListener('error', (e) => {
