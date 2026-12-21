@@ -268,7 +268,12 @@
     if(window.__hznFrame)p=100;
     f.style.width=p+"%";
     if(p===100){finish();return;}
-    if(Date.now()-started>12000){l.className=l.className.replace(/\bloading\b/g,"").trim()+" ready";f.style.width="100%";l.setAttribute("aria-label","Graphics engine is taking longer than expected");setTimeout(function(){l.className+=" done"},700);return;}
+    if(Date.now()-started>12000&&!document.getElementById("xhRetry")){
+      var retry=document.createElement("button");retry.id="xhRetry";retry.type="button";
+      retry.textContent="Still loading · Retry";
+      retry.style.cssText="position:absolute;top:calc(50% + 84px);color:white;background:#1d1d1d;border:0;border-radius:32px;padding:10px 16px;cursor:pointer";
+      retry.onclick=function(){location.reload()};l.appendChild(retry);l.removeAttribute("aria-hidden");
+    }
     requestAnimationFrame(tick);
   }
   if(document.readyState==="complete")requestAnimationFrame(tick);else document.addEventListener("DOMContentLoaded",function(){requestAnimationFrame(tick)},{once:true});
@@ -349,7 +354,7 @@
         </div>
         <div class="hzn-row">
           <div class="hzn-row-head"><span class="hzn-row-label">Spin a<sup>*</sup> = a/M</span><span class="hzn-row-val" id="vSpin">0.00</span></div>
-          <input type="range" class="hzn-slider" id="sSpin" min="-0.998" max="0.998" step="0.01" value="0">
+          <input type="range" class="hzn-slider" id="sSpin" min="-0.998" max="0.998" step="0.001" value="0">
         </div>
       </div>
 
@@ -586,12 +591,13 @@ const commonVertex = `
 const mainFragment = `
 precision highp float;
 varying vec2 vUv;
+uniform float uFov;
+uniform sampler2D uRemoteKerrMap;
+uniform float uRemoteKerrActive;
 uniform vec2 iResolution;
 uniform float iTime;
 uniform vec3 camPos;
 uniform mat3 camMat;
-uniform sampler2D uRemoteKerrMap;
-uniform float uRemoteKerrActive;
 
 uniform float uSpin;
 uniform float uDiskInner;
@@ -606,13 +612,11 @@ uniform float uFrameDrag;
 uniform float uStars;
 uniform float uRings;
 uniform float uSteps;
-uniform float uFast;
 uniform float uHor;
 uniform float uMaxDt;
 uniform float uBound;
 uniform float uTidal;
 uniform float uErgo;
-uniform float uFov;
 
 #define MAX_STEPS 900
 
@@ -623,11 +627,9 @@ float vnoise(vec2 p){
   float a = hash21(i), b = hash21(i+vec2(1.0,0.0)), c = hash21(i+vec2(0.0,1.0)), d = hash21(i+vec2(1.0,1.0));
   return mix(mix(a,b,u.x), mix(c,d,u.x), u.y);
 }
-uniform sampler2D uNoise;
 float fbm(vec2 p){
-  if(uFast>.5){vec2 q=(p+0.5)/256.0;return dot(vec3(textureLod(uNoise,q,0.).r,textureLod(uNoise,2.02*q,0.).r,textureLod(uNoise,4.08*q,0.).r),vec3(.56,.28,.14));}
   float v=0.0, a=0.5;
-  for(int i=0;i<6;i++){ if(uFast>0.5 && i>=4)break; v += a*vnoise(p); p *= 2.02; a *= 0.5; }
+  for(int i=0;i<6;i++){ v += a*vnoise(p); p *= 2.02; a *= 0.5; }
   return v;
 }
 
@@ -681,9 +683,8 @@ vec3 kelvinToRGB(float K){
 }
 
 vec3 gravAccel(vec3 p, float h2){
-  float ir = inversesqrt(max(dot(p,p),1e-12));
-  float ir2 = ir*ir;
-  return (-1.5*h2*ir2*ir2*ir)*p;
+  float r = length(p);
+  return -1.5 * h2 * p / (r*r*r*r*r);
 }
 
 /* Infalling star: a Gaussian body on a plunging spiral. Along the radial axis it is stretched by
@@ -727,8 +728,16 @@ void main(){
 
   bool captured = false;
   float minR = 999.0;
-  float tidalR = length(trailPos[0].xyz);
 
+  vec3 plane=h*inversesqrt(max(h2,1.e-15));
+  bool traceStar=false;
+  if(uTidal>0.5){
+    for(int j=0;j<4;j++){
+      float d=dot(plane,trailPos[j].xyz);
+      if(trailRGB[j].r>0.0 && d*d*trailPos[j].w<1.0)traceStar=true;
+    }
+    if(uFrameDrag>0.5 && abs(uSpin)>0.001)traceStar=true;
+  }
   for(int i=0;i<MAX_STEPS;i++){
     if(float(i) >= uSteps) break;
     float r = length(pos);
@@ -736,10 +745,7 @@ void main(){
     if(r < uHor){ captured = true; break; }
     if(r > uBound){ break; }
 
-    // Longer steps only where the field changes slowly.
-    float dt = clamp(0.16*(r-0.6), 0.012, max(uMaxDt,0.085*r));
-    if(uFast>0.5 && r>3.5)dt*=mix(1.0,1.75,smoothstep(3.5,10.0,r));
-    if(r > max(18.0,uDiskOuter+1.0) && dot(pos,vel)>0.0) break;
+    float dt = clamp(0.16*(r-0.6), 0.012, uMaxDt);
 
     vec3 a1 = gravAccel(pos, h2);
     vec3 velMid = normalize(vel + a1*dt*0.5);
@@ -758,7 +764,7 @@ void main(){
 
     vec3 newPos = pos + velNew*dt;
 
-    if(uTidal > 0.5 && r < 17.0 && abs(r - tidalR) < 5.5){
+    if(traceStar && r < 17.0){
       color += starGlow(posMid)*dt*3.2*transmittance;
     }
 
@@ -833,9 +839,7 @@ void main(){
     color = ergoCol;
   }
 
-  vec3 finalColor = max(color, 0.0);
-
-  gl_FragColor = vec4(finalColor, 1.0);
+  gl_FragColor = vec4(max(color, 0.0), 1.0);
 }
 `;
 
@@ -873,17 +877,11 @@ void main(){
 const compositeFragment = `
 precision highp float;
 uniform sampler2D uScene;
-uniform vec2 uRayPixel;
 uniform sampler2D uBloom;
 uniform float uBloomStrength;
 varying vec2 vUv;
 void main(){
-  vec3 base = texture2D(uScene,vUv).rgb;
-  vec2 dx = vec2(uRayPixel.x,0.0), dy = vec2(0.0,uRayPixel.y);
-  vec3 nearAvg = 0.25*(texture2D(uScene,vUv+dx).rgb+texture2D(uScene,vUv-dx).rgb+
-                       texture2D(uScene,vUv+dy).rgb+texture2D(uScene,vUv-dy).rgb);
-  vec3 c = base + clamp(0.38*(base-nearAvg),-0.22*base,0.22*base);
-  if(uBloomStrength>0.0) c += texture2D(uBloom,vUv).rgb*uBloomStrength;
+  vec3 c = texture2D(uScene, vUv).rgb + texture2D(uBloom, vUv).rgb*uBloomStrength;
   c = vec3(1.0) - exp(-c*1.55);
   c = pow(c, vec3(0.95));
   gl_FragColor = vec4(c, 1.0);
@@ -909,8 +907,12 @@ const trailRGB=Array.from({length:4},()=>new THREE.Vector3());
 Object.assign(uniforms,{trailPos:{value:trailPos},trailAxis:{value:trailAxis},trailRGB:{value:trailRGB},uFast:{value:isLowPower?1:0}});
 function updateTrail(t){
   const fract=x=>x-Math.floor(x), cycle=t/16, idx=Math.floor(cycle);
-  function hash(y){let a=fract(idx*123.34),b=fract(y*345.45);const k=a*(a+34.345)+b*(b+34.345);return fract((a+k)*(b+k));}
-  const phase=hash(3.1)*2*Math.PI, inc=(hash(7.7)-.5)*1.1;
+  function hash(y){
+    const f=Math.fround,a=fract(f(f(idx)*f(123.34))),b=fract(f(f(y)*f(345.45)));
+    const k=f(f(a*f(a+f(34.345)))+f(b*f(b+f(34.345))));
+    return fract(f(f(a+k)*f(b+k)));
+  }
+  const phase=hash(3.1)*6.2831, inc=(hash(7.7)-.5)*1.1;
   const smooth=x=>{x=Math.max(0,Math.min(1,x));return x*x*(3-2*x)};
   for(let j=0;j<4;j++){
     const c=fract(cycle)-j*.02, r=15*Math.exp(-2.708*Math.pow(Math.max(0,c),1.3));
@@ -933,7 +935,7 @@ function refreshPaths(){
   const key=[dist.toFixed(3),maxSlope,us.uBound.value.toFixed(2),us.uHor.value,us.uDiskOuter.value,us.uSteps.value].join('|');
   if(key===pathKey)return;
   pathKey=key;us.uSlope.value=maxSlope;
-  const delta=2*Math.PI/(pathH-2),limit=us.uSteps.value,bound=us.uBound.value,outer=Math.max(18,us.uDiskOuter.value+1),hor=us.uHor.value;
+  const delta=2*Math.PI/(pathH-2),limit=us.uSteps.value,bound=us.uBound.value,hor=us.uHor.value;
   pathData.fill(0);
   for(let i=0;i<pathW;i++){
     const slope=(i+.5)*maxSlope/pathW;
@@ -941,8 +943,8 @@ function refreshPaths(){
     const h2=(dist*vy)**2,ix=i*4,step=4*pathW;
     pathData[ix+step]=1/dist;
     for(let k=0;k<limit;k++){
-      if(r<hor||r>bound||(r>outer&&x*vx+y*vy>0))break;
-      const dt=Math.min(Math.max(.012,.16*(r-.6)),Math.max(us.uMaxDt.value,.085*r));
+      if(r<hor||r>bound)break;
+      const dt=Math.min(Math.max(.012,.16*(r-.6)),us.uMaxDt.value);
       const a=-1.5*h2/(r*r*r*r*r);
       let mx=vx+.5*dt*a*x,my=vy+.5*dt*a*y;
       const half=.5*dt/Math.sqrt(mx*mx+my*my);
@@ -963,23 +965,16 @@ function refreshPaths(){
   }
   pathTex.needsUpdate=true;
 }
-// Tileable turbulence map for the low-power path; generated only once.
-const noiseSize=256,noisePixels=new Uint8Array(noiseSize*noiseSize);
-let randSeed=19417;
-for(let i=0;i<noisePixels.length;i++){randSeed=(Math.imul(randSeed,1664525)+1013904223)>>>0;noisePixels[i]=randSeed>>>24;}
-const noiseTex=new THREE.DataTexture(noisePixels,noiseSize,noiseSize,THREE.RedFormat);
-noiseTex.magFilter=noiseTex.minFilter=THREE.LinearFilter;
-noiseTex.wrapS=noiseTex.wrapT=THREE.RepeatWrapping;noiseTex.needsUpdate=true;
-uniforms.uNoise={value:noiseTex};
 const orbitFragment = `
 precision highp float;
 varying vec2 vUv;
+uniform float uFov;
+uniform sampler2D uRemoteKerrMap;
+uniform float uRemoteKerrActive;
 uniform vec2 iResolution;
 uniform float iTime;
 uniform vec3 camPos;
 uniform mat3 camMat;
-uniform sampler2D uRemoteKerrMap;
-uniform float uRemoteKerrActive;
 
 uniform float uSpin;
 uniform float uDiskInner;
@@ -994,13 +989,11 @@ uniform float uFrameDrag;
 uniform float uStars;
 uniform float uRings;
 uniform float uSteps;
-uniform float uFast;
 uniform float uHor;
 uniform float uMaxDt;
 uniform float uBound;
 uniform float uTidal;
 uniform float uErgo;
-uniform float uFov;
 
 #define MAX_STEPS 900
 
@@ -1011,11 +1004,9 @@ float vnoise(vec2 p){
   float a = hash21(i), b = hash21(i+vec2(1.0,0.0)), c = hash21(i+vec2(0.0,1.0)), d = hash21(i+vec2(1.0,1.0));
   return mix(mix(a,b,u.x), mix(c,d,u.x), u.y);
 }
-uniform sampler2D uNoise;
 float fbm(vec2 p){
-  if(uFast>.5){vec2 q=(p+0.5)/256.0;return dot(vec3(textureLod(uNoise,q,0.).r,textureLod(uNoise,2.02*q,0.).r,textureLod(uNoise,4.08*q,0.).r),vec3(.56,.28,.14));}
   float v=0.0, a=0.5;
-  for(int i=0;i<6;i++){ if(uFast>0.5 && i>=4)break; v += a*vnoise(p); p *= 2.02; a *= 0.5; }
+  for(int i=0;i<6;i++){ v += a*vnoise(p); p *= 2.02; a *= 0.5; }
   return v;
 }
 
@@ -1069,9 +1060,8 @@ vec3 kelvinToRGB(float K){
 }
 
 vec3 gravAccel(vec3 p, float h2){
-  float ir = inversesqrt(max(dot(p,p),1e-12));
-  float ir2 = ir*ir;
-  return (-1.5*h2*ir2*ir2*ir)*p;
+  float r = length(p);
+  return -1.5 * h2 * p / (r*r*r*r*r);
 }
 
 /* Infalling star: a Gaussian body on a plunging spiral. Along the radial axis it is stretched by
@@ -1103,7 +1093,7 @@ uniform highp sampler2D uPaths;
 uniform float uSlope;
 float orbitR(int col,float angle,float endAngle){
   if(angle<0.0||angle>endAngle||angle>=6.28318)return 0.0;
-  float p=angle*30.3980301;
+  float p=angle*(191./6.2831853);
   int row=int(p)+1;
   float a=texelFetch(uPaths,ivec2(col,row),0).x;
   float b=texelFetch(uPaths,ivec2(col,min(192,row+1)),0).x;
@@ -1114,18 +1104,25 @@ void main(){
   vec3 radial=normalize(camPos);
   float len=length(uv);
   vec3 tangent=camMat*vec3(len>0.000001?uv/len:vec2(1.,0.),0.);
-  int col=min(1535,int(1536.0*len*uFov/(1.5*uSlope)));
-  vec4 ray=texelFetch(uPaths,ivec2(col,0),0);
-  if(ray.w<0.){gl_FragColor=vec4(0.,0.,0.,1.);return;}
+  float indexF=clamp(1536.0*len*uFov/(1.5*uSlope)-0.5,0.0,1534.9999);
+  int col=int(indexF);
+  float blend=fract(indexF);
+  vec4 lo=texelFetch(uPaths,ivec2(col,0),0),hi=texelFetch(uPaths,ivec2(col+1,0),0);
+  if((blend<0.5?lo.w:hi.w)<0.){gl_FragColor=vec4(0.,0.,0.,1.);return;}
+  if(lo.w<0.)lo=hi;
+  if(hi.w<0.)hi=lo;
+  vec4 ray=mix(lo,hi,blend);
   vec3 vel=ray.x*radial+ray.y*tangent;
   float minR=ray.z;
   bool captured=false;
   vec3 color=vec3(0.),ergoCol=vec3(0.);
   float transmittance=1.;
   float hit=mod(atan(-radial.y,tangent.y)+3.14159265,3.14159265);
+  if(abs(radial.y)<1.e-7)hit=8.;
   for(int n=0;n<2;n++){
     float phiHit=hit+float(n)*3.14159265;
-    float radius=orbitR(col,phiHit,ray.w);
+    float ra=orbitR(col,phiHit,lo.w),rb=orbitR(col+1,phiHit,hi.w);
+    float radius=(ra>0. && rb>0.)?mix(ra,rb,blend):(blend<0.5?ra:rb);
     vec3 hitp=radius*(radial*cos(phiHit)+tangent*sin(phiHit));
       float rd = length(hitp.xz);
       if(rd > uDiskInner && rd < uDiskOuter){
@@ -1181,13 +1178,24 @@ void main(){
       float st=trailPos[j].w,across=dot(normal,pt);
       if(across*across*st>0.81)continue;
       float ang=mod(atan(dot(pt,tangent),dot(pt,radial))+6.2831853,6.2831853);
-      float rr=orbitR(col,ang,ray.w);
+      float ra=orbitR(col,ang,lo.w),rb=orbitR(col+1,ang,hi.w);
+      float rr=ra>0. && rb>0.?mix(ra,rb,blend):max(ra,rb);
       if(rr<=0.)continue;
-      vec3 delta=rr*(cos(ang)*radial+sin(ang)*tangent)-pt;
-      float along=dot(delta,trailAxis[j].xyz);
-      vec3 transverse=delta-along*trailAxis[j].xyz;
-      float q=(dot(transverse,transverse)*st+along*along*trailAxis[j].w)*14.7928994;
-      color+=trailRGB[j]*exp(-q)*1.38*inversesqrt(st)*transmittance;
+      float da=0.03289626;
+      float prev=orbitR(col,max(0.,ang-da),lo.w),next=orbitR(col,ang+da,lo.w);
+      float dr=(next>0.&&prev>0.)?(next-prev)/(2.*da):0.;
+      vec3 er=cos(ang)*radial+sin(ang)*tangent;
+      vec3 et=cos(ang)*tangent-sin(ang)*radial;
+      vec3 dir=normalize(er*dr+et*rr);
+      vec3 delta=rr*er-pt;
+      vec3 axis=trailAxis[j].xyz;
+      float along=dot(delta,axis),rate=dot(dir,axis);
+      vec3 dv=dir-rate*axis,dp=delta-along*axis;
+      float a=dot(dv,dv)*st+rate*rate*trailAxis[j].w;
+      float b=dot(dp,dv)*st+along*rate*trailAxis[j].w;
+      float c=dot(dp,dp)*st+along*along*trailAxis[j].w;
+      float q=max(0.,c-b*b/a)*14.7928994;
+      if(q<12.)color+=trailRGB[j]*exp(-q)*1.4747*inversesqrt(a)*transmittance;
     }
   }
   if(!captured){
@@ -1213,7 +1221,7 @@ const brightUniforms = { uTex:{ value:null }, uThreshold:{ value:0.62 } };
 const brightMaterial = new THREE.ShaderMaterial({ uniforms:brightUniforms, vertexShader:commonVertex, fragmentShader:brightFragment });
 const blurUniforms = { uTex:{ value:null }, uTexel:{ value:new THREE.Vector2() }, uDir:{ value:new THREE.Vector2(1,0) } };
 const blurMaterial = new THREE.ShaderMaterial({ uniforms:blurUniforms, vertexShader:commonVertex, fragmentShader:blurFragment });
-const compUniforms = { uRayPixel:{value:new THREE.Vector2()}, uScene:{ value:null }, uBloom:{ value:null }, uBloomStrength:{ value:0.7 } };
+const compUniforms = { uScene:{ value:null }, uBloom:{ value:null }, uBloomStrength:{ value:0.7 } };
 const compMaterial = new THREE.ShaderMaterial({ uniforms:compUniforms, vertexShader:commonVertex, fragmentShader:compositeFragment });
 
 const rtOpts = { minFilter:THREE.LinearFilter, magFilter:THREE.LinearFilter, depthBuffer:false, stencilBuffer:false, type:renderer.extensions.has("EXT_color_buffer_float")?THREE.HalfFloatType:THREE.UnsignedByteType };
@@ -1222,9 +1230,8 @@ function buildTargets(){
 
   const w = Math.max(2, Math.floor(window.innerWidth*DPR*adaptiveScale));
   const h = Math.max(2, Math.floor(window.innerHeight*DPR*adaptiveScale));
-  compUniforms.uRayPixel.value.set(1/w,1/h);
   if(rtScene) rtScene.setSize(w,h); else rtScene = new THREE.WebGLRenderTarget(w, h, rtOpts);
-  const divisor=uniforms.uFast.value?4:3;
+  const divisor=2;
   const bw = Math.max(2, Math.floor(w/divisor)), bh = Math.max(2, Math.floor(h/divisor));
   if(rtA) rtA.setSize(bw,bh); else rtA = new THREE.WebGLRenderTarget(bw, bh, rtOpts);
   if(rtB) rtB.setSize(bw,bh); else rtB = new THREE.WebGLRenderTarget(bw, bh, rtOpts);
@@ -1233,7 +1240,7 @@ function buildTargets(){
 buildTargets();
 
 function renderFrame(){
-  const reuse=uniforms.uFast.value>0 && Math.abs(uniforms.uSpin.value)<.0001 && !uniforms.uRemoteKerrActive.value && renderer.capabilities.isWebGL2;
+  const reuse=Math.abs(uniforms.uSpin.value)<.0001 && !uniforms.uRemoteKerrActive.value && renderer.capabilities.isWebGL2;
   if(reuse)refreshPaths();
   quad.material = reuse?orbitMaterial:mainMaterial;
   renderer.setRenderTarget(rtScene);
@@ -1248,7 +1255,7 @@ function renderFrame(){
     renderer.render(scene, camera);
     quad.material = blurMaterial;
     let src = rtA, dst = rtB;
-    for(let i=0;i<(isLowPower||adaptiveScale<.65?1:2);i++){
+    for(let i=0;i<2;i++){
       blurUniforms.uTex.value = src.texture; blurUniforms.uDir.value.set(1,0);
       renderer.setRenderTarget(dst); renderer.render(scene, camera);
       [src,dst] = [dst,src];
@@ -1284,7 +1291,7 @@ window.addEventListener('pointermove', (e) => {
   moved += Math.abs(dx)+Math.abs(dy);
   if(mode==='tg'){ TGV.angle += dx*0.005; TGV.h = Math.max(6, Math.min(150, TGV.h + dy*0.25)); }
   else { dragAngle += dx*0.005; dragHeight = Math.max(-8, Math.min(10, dragHeight - dy*0.02)); }
-  lastX = e.clientX; lastY = e.clientY; cachedLab.input();
+  lastX = e.clientX; lastY = e.clientY; queueAnimate();
 });
 window.addEventListener('pointerup', (e) => {
   if(isDragging && mode==='tg' && moved < 6) pickObject(e.clientX, e.clientY);
@@ -1301,7 +1308,7 @@ function zoomBy(f){
     state.obsDistance = Math.max(6, Math.min(55, state.obsDistance*f));
     el.sDist.value = state.obsDistance.toFixed(1);
     syncLabel(el.vDist, state.obsDistance.toFixed(1)+' r_s');
-    cachedLab.input();
+    queueAnimate();
     const statValue=el.stats.lastElementChild?.lastElementChild;
     if(statValue)statValue.textContent=timeDilationAt(state.obsDistance).toFixed(3)+'×';
   }
@@ -1325,7 +1332,6 @@ canvas.addEventListener('touchend', (e) => { if(e.touches.length < 2) pinchStart
    ========================================================================= */
 let updatePending = false;
 function scheduleUpdate(){
-  cachedLab.input();
   if(updatePending) return;
   updatePending = true;
   requestAnimationFrame(() => { pushUniforms(); updateStats(); updatePending = false;queueAnimate(); });
@@ -1506,7 +1512,7 @@ el.spinPresets.forEach(btn => btn.addEventListener('click', () => {
 }));
 el.reset.addEventListener('click', () => {
   uniforms.uRemoteKerrActive.value = 0;
-  Object.assign(state, DEFAULTS);
+  Object.assign(state, DEFAULTS);dragAngle=0;dragHeight=2.2;
   el.sMass.value = state.massLog; el.sSpin.value = state.spin;
   el.sDiskIn.value = state.diskInner; el.sDiskOut.value = state.diskOuter;
   el.sDens.value = state.diskDensity; el.sBright.value = state.diskBrightness; el.sSwirl.value = state.swirl;
@@ -1518,7 +1524,7 @@ el.reset.addEventListener('click', () => {
   el.cBloom.checked = state.bloom; el.cStars.checked = state.stars; el.cRings.checked = state.rings;
   el.presets.forEach(b => b.classList.remove('is-active')); el.spinPresets.forEach(b => b.classList.remove('is-active'));
   applyDiskInnerConstraint();
-  el.sMass.dispatchEvent(new Event('input'));
+  for(const sl of [el.sMass,el.sSpin,el.sDiskOut,el.sDens,el.sBright,el.sSwirl,el.sDist,el.sFov,el.sSteps,el.sBloom])sl.dispatchEvent(new Event('input'));
 });
 
 /* =========================================================================
@@ -2794,7 +2800,8 @@ function setMode(m){
   if(m==='tg'){ TGV.angle = auto + dragAngle; if(innerWidth<=860) openPanel(false); hint.textContent = innerWidth<=640 ? 'Drag objects up onto the field · tap one to analyse' : 'Drag an object onto the field · tap an object to analyse · scroll to zoom'; }
   else { dragAngle = TGV.angle - auto; closeObs(); EDIT.classList.remove('is-open'); hint.textContent = 'Drag to orbit · Scroll to zoom'; drag = null; GHOST.style.display = 'none'; }
   tgStats.reset();
-  if(m==='tg'){curDist=TGV.dist;curH=TGV.h;groundHost.open()}else groundHost.pause();
+  if(m==='tg'){curDist=TGV.dist;curH=TGV.h;groundHost.open()}
+  else{curDist=state.obsDistance;curH=dragHeight;groundHost.pause()}
   mode = m;queueAnimate(); root.classList.toggle('is-tg', m==='tg'); tgBtn.classList.toggle('is-on', m==='tg');
   $('hznTGlbl').textContent = m==='tg' ? 'Back to lab' : 'Testing ground';
 }
@@ -2820,15 +2827,14 @@ void main(){
   vec2 p=vec2(uRadius,0.),v=normalize(vec2(-1.,slope));
   float h=uRadius*v.y,grav=-1.5*h*h;
   float r=uRadius,phi=0.,closest=r;
-  float outerLimit=max(18.,uDiskOuter+1.);
   int first=(block-1)*16;
   int j=0;
   vec4 accum0,accum1,accum2,accum3;
   accum0=vec4(0.);accum1=vec4(0.);accum2=vec4(0.);accum3=vec4(0.);
   // Rays initially head inward. March only as far as this block needs.
   for(int stepIndex=0;stepIndex<900;++stepIndex){
-    if(float(stepIndex)>=uSteps||r<uHor||r>uBound||(r>outerLimit&&dot(p,v)>0.))break;
-    float dt=clamp(.16*(r-.6),.012,max(uMaxDt,.085*r));
+    if(float(stepIndex)>=uSteps||r<uHor||r>uBound)break;
+    float dt=clamp(.16*(r-.6),.012,uMaxDt);
     float inv=1./r,inv2=inv*inv;
     vec2 mid=p+normalize(v+p*(.5*grav*dt*inv*inv2*inv2))*(dt*.5);
     float im=inversesqrt(dot(mid,mid)),im2=im*im;
@@ -2880,9 +2886,15 @@ float orbitR(int col,float angle,float endAngle){
 // camera target and scalar controls, never full pixel maps.
 function lensWorker(){
 'use strict';
-let gl,stage,table,full,orbit,extract,blur,finish,paths,noise,hdr,scene,ping,pong;
+let gl,stage,table,full,orbit,extract,blur,finish,paths,hdr,scene,ping,pong;
 let on=false,scheduled=false,view=null,distance=0,height=0,rotation=0,time=0,previous=0,dirty=true,painted=false;
 let first=0,times=[],peak=0,motionPeak=0,revision=0,movedAt=0,angular=0,shown=0,spinSource;
+let fence=null,scale=1,balancedAt=0;
+function fit(){
+  const cap=Math.abs(view.s.spin)>.0001?Math.max(160000,1400000*scale*scale):2400000;
+  const f=Math.min(scale,Math.sqrt(cap/(view.w*view.h)));
+  resize(Math.max(2,Math.round(view.w*f)),Math.max(2,Math.round(view.h*f)));
+}
 const VA=`#version 300 es
 out vec2 vUv;
 void main(){
@@ -2952,7 +2964,7 @@ function resize(w,h){
   if(scene&&w===stage.width&&h===stage.height)return;
   for(const rt of [scene,ping,pong])if(rt){rt.tex.forEach(t=>gl.deleteTexture(t));gl.deleteFramebuffer(rt.f)}
   stage.width=w;stage.height=h;scene=target(w,h);
-  const bw=Math.max(2,w/3|0),bh=Math.max(2,h/3|0);
+  const bw=Math.max(2,w/2|0),bh=Math.max(2,h/2|0);
   ping=target(bw,bh);pong=target(bw,bh);dirty=true;
 }
 function init(m){
@@ -2964,15 +2976,17 @@ function init(m){
   table=program(m.paths);orbit=program(m.orbit);spinSource=m.full;
   extract=program(m.bright);blur=program(m.blur);finish=program(m.finish);
   paths=target(1536,13,4);
-  noise=texture(256,256,gl.R8,gl.LINEAR,gl.REPEAT);
-  gl.texSubImage2D(gl.TEXTURE_2D,0,0,0,256,256,gl.RED,gl.UNSIGNED_BYTE,m.noise);
 }
 const trailPos=new Float32Array(16),trailAxis=new Float32Array(16),trailRGB=new Float32Array(12);
 const matrix=new Float32Array(9);
 function updateTrail(t){
   const fract=x=>x-Math.floor(x), cycle=t/16, idx=Math.floor(cycle);
-  function hash(y){let a=fract(idx*123.34),b=fract(y*345.45);const k=a*(a+34.345)+b*(b+34.345);return fract((a+k)*(b+k));}
-  const phase=hash(3.1)*2*Math.PI, inc=(hash(7.7)-.5)*1.1;
+  function hash(y){
+    const f=Math.fround,a=fract(f(f(idx)*f(123.34))),b=fract(f(f(y)*f(345.45)));
+    const k=f(f(a*f(a+f(34.345)))+f(b*f(b+f(34.345))));
+    return fract(f(f(a+k)*f(b+k)));
+  }
+  const phase=hash(3.1)*6.2831, inc=(hash(7.7)-.5)*1.1;
   const smooth=x=>{x=Math.max(0,Math.min(1,x));return x*x*(3-2*x)};
   for(let j=0;j<4;j++){
     const c=fract(cycle)-j*.02, r=15*Math.exp(-2.708*Math.pow(Math.max(0,c),1.3));
@@ -2993,8 +3007,8 @@ function pass(t){
   previous=t;time+=dt*view.speed;
   const k=1-Math.exp(-dt*16);
   const oldD=distance,oldH=height;
-  distance=move(distance,view.d,k);height=move(height,view.hgt,k);
-  rotation=move(rotation,view.rot,1-Math.exp(-dt*25));
+  distance=view.ground?view.d:move(distance,view.d,k);height=view.ground?view.hgt:move(height,view.hgt,k);
+  rotation=view.ground?view.rot:move(rotation,view.rot,1-Math.exp(-dt*25));
   angular+=dt*view.rate;
   const a=rotation+angular,co=Math.cos(a),si=Math.sin(a),r=Math.hypot(distance,height);
   const x=distance/r,y=height/r;
@@ -3018,20 +3032,22 @@ function pass(t){
   gl.uniform1f(u.uDiskBrightness,s.diskBrightness);gl.uniform1f(u.uBaseKelvin,view.kelvin);gl.uniform1f(u.uSwirl,s.swirl);
   gl.uniform1f(u.uDoppler,+s.doppler);gl.uniform1f(u.uRedshift,+s.redshift);gl.uniform1f(u.uStars,+s.stars);gl.uniform1f(u.uRings,+s.rings);
   gl.uniform1f(u.uFov,view.fov);gl.uniform1f(u.uTidal,+(s.tidal&&r<70));gl.uniform1f(u.uSpin,s.spin);gl.uniform1f(u.uSteps,s.steps);
-  gl.uniform1f(u.uFast,1);gl.uniform1f(u.uErgo,+s.kerr);gl.uniform1f(u.uFrameDrag,+s.frameDrag);gl.uniform1f(u.uRemoteKerrActive,0);
+  gl.uniform1f(u.uErgo,+s.kerr);gl.uniform1f(u.uFrameDrag,+s.frameDrag);gl.uniform1f(u.uRemoteKerrActive,0);
   updateTrail(time);
   gl.uniform4fv(u.trailPos,trailPos);gl.uniform4fv(u.trailAxis,trailAxis);gl.uniform3fv(u.trailRGB,trailRGB);
-  bind(u.uPaths,paths.tex[0]);bind(u.uPaths1,paths.tex[1],1);bind(u.uPaths2,paths.tex[2],2);bind(u.uPaths3,paths.tex[3],3);bind(u.uNoise,noise,4);bind(u.uRemoteKerrMap,noise,4);
+  bind(u.uPaths,paths.tex[0]);bind(u.uPaths1,paths.tex[1],1);bind(u.uPaths2,paths.tex[2],2);bind(u.uPaths3,paths.tex[3],3);bind(u.uRemoteKerrMap,paths.tex[0],4);
   draw();
   const bloom=s.bloom&&s.bloomStrength>0;
   if(bloom){
     let v=use(extract,ping);bind(v.uTex,scene.tex[0]);gl.uniform1f(v.uThreshold,.62);draw();
+    for(let j=0;j<2;j++){
     v=use(blur,pong);gl.uniform2f(v.uTexel,1/ping.w,1/ping.h);bind(v.uTex,ping.tex[0]);gl.uniform2f(v.uDir,1,0);draw();
     use(blur,ping);bind(v.uTex,pong.tex[0]);gl.uniform2f(v.uDir,0,1);draw();
+    }
   }
   const final=use(finish,null);
   bind(final.uScene,scene.tex[0]);bind(final.uBloom,ping.tex[0],1);
-  gl.uniform1f(final.uBloomStrength,bloom?s.bloomStrength:0);gl.uniform2f(final.uRayPixel,1/w,1/h);draw();
+  gl.uniform1f(final.uBloomStrength,bloom?s.bloomStrength:0);draw();
   if(!painted){
     const err=gl.getError();if(err)throw Error('WebGL error '+err);
     self.postMessage({painted:true});painted=true;
@@ -3043,7 +3059,13 @@ function queue(){
 function tick(){
   scheduled=false;if(!on)return;
   try{
+    if(fence){
+      const state=gl.clientWaitSync(fence,0,0);
+      if(state===gl.TIMEOUT_EXPIRED){queue();return}
+      gl.deleteSync(fence);fence=null;
+    }
     const now=performance.now();pass(now);
+    fence=gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE,0);gl.flush();
     if(shown){
       const dt=now-shown;
       times.push(dt);peak=Math.max(peak,dt);
@@ -3053,7 +3075,12 @@ function tick(){
     if(!first)first=now;
     if(now-first>2000){
       times.sort((a,b)=>a-b);
-      self.postMessage({clock:time,fps:times.length*1000/(now-first),p95:times[Math.floor(times.length*.95)],peak,motionPeak,rev:revision,d:distance,hgt:height,rot:rotation,spin:view.s.spin});
+      const fps=times.length*1000/(now-first);
+      if(now-balancedAt>1900){
+        const next=fps<29?Math.max(.44,scale*Math.max(.65,Math.sqrt(fps/34))):fps>48?Math.min(1,scale*1.1):scale;
+        if(Math.abs(next-scale)>.035){scale=next;balancedAt=now;fit()}
+      }
+      self.postMessage({clock:time,ground:view.ground,w:stage.width,h:stage.height,fps,p95:times[Math.floor(times.length*.95)],peak,motionPeak,rev:revision,d:distance,hgt:height,rot:rotation,spin:view.s.spin});
       first=now;times=[];peak=motionPeak=0;
     }
     queue();
@@ -3064,9 +3091,9 @@ self.onmessage=({data:m})=>{
     if(m.stage){init(m);return}
     if(m.pause){on=false;previous=shown=first=0;painted=false;times=[];peak=motionPeak=0;return}
     const v=m.view;
-    if(!on){distance=v.d;height=v.hgt;rotation=v.rot;time=v.t;angular=v.auto;previous=0;}
+    if(!on||view?.ground!==v.ground){dirty=true;distance=v.d;height=v.hgt;rotation=v.rot;time=v.t;angular=v.auto;previous=0;}
     if(!view||view.fov!==v.fov||v.s.steps!==view.s.steps||v.s.diskOuter!==view.s.diskOuter||view.s.spin!==v.s.spin||view.horizon!==v.horizon)dirty=true;
-    view=v;revision++;movedAt=performance.now();on=true;resize(v.w,v.h);queue();
+    view=v;revision++;movedAt=performance.now();on=true;fit();queue();
   }catch(err){on=false;self.postMessage({failure:err.message})}
 };
 }
@@ -3087,26 +3114,52 @@ for(let i=0;i<256;i++)white[i]=color(i*.90,i*.94,i);
 function maps(){
   // Direction atlas: each row is a circle of constant declination.
   sky=new B(4096*2048);grain=new B(2048*512);
-  for(let i=0;i<53000;i++){
+  for(let i=0;i<26500;i++){
     const x=rand()*4096|0,y=rand()*2046+1|0,at=x+4096*y;
-    const power=rand()**5,lum=6+power*248,halo=lum*power*.4|0;
+    const power=rand()**5,lum=3+power*223,halo=lum*power*.32|0;
     sky[at]=lum;
     if(halo>1)for(const d of [-1,1,-4096,4096])sky[at+d]=max(sky[at+d],halo);
   }
-  sky.fill(0,0,4096);const wave=new F(grain.length);
-  for(let f=0;f<6;f++){
-    const nx=16<<f,ny=32<<f,z=new F(nx*ny);for(let i=0;i<z.length;i++)z[i]=rand();
-    for(let r=0;r<512;r++){
-      const v=r*ny/512,i=(v|0)*nx,j=(i+nx)%z.length,t=smooth(v%1);
-      for(let x=0;x<2048;x++){
-        const a=x*nx/2048,b=a|0,c=(b+1)%nx,u=smooth(a-b);
-        wave[r*2048+x]+=((z[i+b]*(1-u)+z[i+c]*u)*(1-t)+(z[j+b]*(1-u)+z[j+c]*u)*t)*(.5/(1<<f));
-      }
-    }
+  sky.fill(0,0,4096);
+  const f=Math.fround,fract=x=>x-floor(x);
+  function hash(x,y){
+    const a=fract(f(x*f(123.34))),b=fract(f(y*f(345.45)));
+    const k=f(f(a*f(a+f(34.345)))+f(b*f(b+f(34.345))));
+    return fract(f(f(a+k)*f(b+k)));
   }
-  for(let i=0;i<wave.length;i++){
-    const n=wave[i],n2=wave[(2*i+78131)&1048575];
-    grain[i]=min(255,112*(.45+1.15*n*n2+.5*smooth((n-.55)/.4)));
+  function octaveMap(freq,shift){
+    const table=new F(1024*512),idx=new Int32Array(1024),mix=new F(1024);
+    for(let k=0;k<6;k++){
+      const nx=Math.ceil(2.5*PI*freq),base=floor(shift)-nx-1,w=2*nx+5;
+      let a=new F(w),b=new F(w),prev=-2;
+      for(let x=0;x<1024;x++){
+        const z=shift+(x/1024-.5)*TAU*2.5*freq;
+        idx[x]=floor(z)-base;mix[x]=smooth(z-floor(z));
+      }
+      for(let y=0;y<512;y++){
+        const v=shift+y*(28/512)*freq,row=floor(v),t=smooth(v-row);
+        if(row!==prev){
+          const tmp=a;a=b;b=tmp;
+          for(let x=0;x<w;x++){
+            if(row!==prev+1)a[x]=hash(x+base,row);
+            b[x]=hash(x+base,row+1);
+          }
+          prev=row;
+        }
+        for(let x=0;x<1024;x++){
+          const i=idx[x],m=mix[x],p=a[i]+(a[i+1]-a[i])*m,q=b[i]+(b[i+1]-b[i])*m;
+          table[y*1024+x]+=(p+(q-p)*t)*(.5/(1<<k));
+        }
+      }
+      freq*=2.02;shift*=2.02;
+    }
+    return table;
+  }
+  const a=octaveMap(1,0),b=octaveMap(2,13);
+  for(let i=0;i<a.length;i++){
+    const g=min(255,112*(.45+1.15*a[i]*b[i]+.5*smooth((a[i]-.55)/.4)));
+    grain[2*i]=g;
+    grain[2*i-1]=(g+grain[2*i-2])*.5;
   }
 }
 
@@ -3114,26 +3167,28 @@ white.fill(white[255],256);
 let W,H,Y=0,N,scale,dx,dy,maxSlope,params;
 let paths=new F(1536*193*4),projection;
 let cols, rows, pitch, shadow,mesh,blurX,halo,pixels,spans,slices;
-const tile=7, stride=20;
+const tile=6, stride=20;
 function radius(k,a){
   if(a>=TAU||a>paths[k+3])return 0;
   let f=a*191/TAU,j=k+6144*((f|0)+1),p=paths[j],q=paths[j+6144]||p;
   return p>0?1/(p+(q-p)*(f%1)):0;
 }
+let columns=1536;
 function rays(dist){
-  const limit=params.s.steps,outer=max(18,params.s.diskOuter+1),hor=params.horizon,
+  const limit=params.s.steps,hor=params.horizon,
         bound=max(60,dist+6),cap=min(1.6,max(.28,.28+(dist-40)*.02));
-  const delta=TAU/191;
+  const delta=TAU/191,cs=cos(delta),sn=sin(delta);
   let dead=0;
-  for(let i=0;i<1536;i++){
+  for(let i=0;i<columns;i++){
 
-    const slope=(i+.5)*maxSlope/1536;
+    let ux=cs,uy=sn;
+    const slope=(i+.5)*maxSlope/columns;
     let x=dist,y=0,vx=-1/Math.sqrt(1+slope*slope),vy=-vx*slope,r=dist,angle=0,nearest=r,j=1;
     const h2=(dist*vy)**2,ix=i*4,step=4*1536;
     paths[ix+step]=1/dist;
     for(let k=0;k<limit;k++){
-      if(r<hor||r>bound||(r>outer&&x*vx+y*vy>0))break;
-      const dt=Math.min(Math.max(.012,.16*(r-.6)),Math.max(cap,.085*r));
+      if(r<hor||r>bound)break;
+      const dt=min(max(.012,.16*(r-.6)),cap);
       const a=-1.5*h2/(r*r*r*r*r);
       let mx=vx+.5*dt*a*x,my=vy+.5*dt*a*y;
       const half=.5*dt/Math.sqrt(mx*mx+my*my);
@@ -3141,17 +3196,19 @@ function rays(dist){
       const r2=mx*mx+my*my,acc=-1.5*h2*dt/(r2*r2*Math.sqrt(r2));
       vx+=acc*mx;vy+=acc*my;
       const iv=1/Math.sqrt(vx*vx+vy*vy);vx*=iv;vy*=iv;
-      const nextAngle=angle+Math.atan2(dt*(x*vy-y*vx),r*r+dt*(x*vx+y*vy));
-      x+=vx*dt;y+=vy*dt;
-      const nr=Math.sqrt(x*x+y*y);
-      while(j<=191&&j*delta<=nextAngle){
-        const t=(j*delta-angle)/(nextAngle-angle);
-        paths[ix+(j+1)*step]=(1-t)/r+t/nr;j++;
+      const nx=x+vx*dt,ny=y+vy*dt;
+      while(j<=191 && ny*ux>=nx*uy){
+        const a=x*uy-y*ux,b=ny*ux-nx*uy;
+        const t=a/(a+b||1),rho=(x+t*(nx-x))*ux+(y+t*(ny-y))*uy;
+        paths[ix+(j+1)*step]=1/max(1e-6,rho);
+        const old=ux;ux=old*cs-uy*sn;uy=uy*cs+old*sn;j++;
       }
-      angle=nextAngle;r=nr;nearest=Math.min(nearest,r);
+      x=nx;y=ny;r=sqrt(x*x+y*y);nearest=min(nearest,r);
     }
+    angle=atan2(y,x);
+    if(angle<0)angle+=TAU;
+    if(j>191)angle=TAU;
     paths[ix]=vx;paths[ix+1]=vy;paths[ix+2]=nearest;paths[ix+3]=r<hor?-angle:angle;
-
     if(r<hor)dead=i+1;
     if(j<192)paths[ix+(j+1)*step]=0;
   }
@@ -3167,7 +3224,7 @@ function layout(w,h){
 function node(i,sx,sy,mesh=null,precise=false){
  if(!mesh)throw Error("Missing projection grid");
  const s=params.s, rr=sqrt(sx*sx+sy*sy)||1e-9;
- const z=min(1534.999999,max(0,rr/pitch-.5)),c=z|0,k=c*4,f=z-c;
+ const z=min(columns-1.000001,max(0,rr/pitch-.5)),c=z|0,k=c*4,f=z-c;
  if(paths[k+3]<0){mesh[i+3]=-1;return}
  const tx=-dy*sy/rr,ty=dx*sy/rr,tz=sx/rr;
  let band=0;
@@ -3178,8 +3235,7 @@ function node(i,sx,sy,mesh=null,precise=false){
  mesh[i+1]=1023.5+Math.asin(max(-1,min(1,vy)))*2047/PI;
  band=exp(-26*(.25*vx+.92*vy+.3*vz)**2);
  }
- const tilt=abs(dy)<.001?(dy<0?-.001:.001):dy;
- const hit=(atan2(-tilt,ty)+PI)%PI;
+ const hit=abs(dy)<1e-7?TAU:(atan2(-dy,ty)+PI)%PI;
  let tr=1,light=0;
  for(let n=0;n<2;n++){
    const a=hit+n*PI,r0=radius(k,a),r1=radius(k+4,a);
@@ -3193,14 +3249,14 @@ function node(i,sx,sy,mesh=null,precise=false){
    const temp=max(10,params.kelvin*sqrt(sqrt(flux))*.01);
    const dens=min(.97,s.diskDensity*smooth((rd-s.diskInner)/.15)*smooth((s.diskOuter-rd)/.6));
    const power=flux*min(4,max(.05,gf*gf*gf))*s.diskBrightness*dens*tr*1024/112;
-   mesh[j]=phi*2048/TAU+2048;mesh[j+1]=log(rd)*132;mesh[j+2]=1.4*s.swirl*2048/(TAU*sqrt(rd));
+   mesh[j]=phi*2048/TAU+3072;mesh[j+1]=max(0,log(rd)*8*512/28);mesh[j+2]=1.4*s.swirl*2048/(TAU*sqrt(rd));
    mesh[j+3]=power;mesh[j+4]=power*max(0,min(1,(99.4708*log(temp)-161.1196)/255));
    mesh[j+5]=temp<=19?0:power*max(0,min(1,(138.5177*log(temp-10)-305.0448)/255));
    mesh[j+6]=rd;mesh[j+7]=tr;
    tr*=1-.9*dens;light+=max(0,power*.09-.35);
  }
  const glow=smooth((1.5-paths[k+2])/.48);
- mesh[i+2]=((params.ground?0:1+band*7.5)+230*glow*glow)*tr;
+ mesh[i+2]=((params.ground||!s.stars?0:1+band*16)+230*glow*glow)*tr;
  mesh[i+3]=light;
 }
 function build(){
@@ -3258,7 +3314,7 @@ function skyPass(out,phase){
        const off=x-block*tile;
        let u=u0+phase+du*off,t=b+db*off,m=c+dc*off;
        for(;x<end;x++,u+=du,t+=db,m+=dc){
-          out[base+x]=(min(255,max(1,m|0))<<24)|((t|0)<<12)|(u&4095);
+          out[base+x]=(min(255,max(0,m|0))<<24)|((t|0)<<12)|(u&4095);
        }
      }
    }
@@ -3320,7 +3376,7 @@ function detail(){
  box=ground?[x0,y0,x1-x0,y1-y0]:null;
  fineN=0;
  if(!fine.length)fine=new F(8192*8);
- if(!params.exact||(!ground&&params.d*params.fov<31))return;
+ if(!params.exact)return;
  const tmp=new F(20);
  // Refine only tiles whose rays can meet the disk. Include a margin for
  // thin silhouettes and near-horizontal crossings at low inclination.
@@ -3377,14 +3433,22 @@ function render(t,a){
 // A broad tidal image can cover many of the same pixels on adjacent rays.
 // Sample its smooth intensity field in polar coordinates, then composite once.
 const beam=new F(1536);
+function tidalWeight(k,dir,r,dist,st){
+ const da=TAU/191;
+ const a=radius(k,max(0,dir-da)),b=radius(k,dir+da);
+ const slope=a&&b?(b-a)/(2*da*r):0,s2=slope*slope;
+ const u=(st+s2/(st*st))/(1+s2);
+ const q=(r-dist)**2/(.0676*st*st+.0676*s2/st);
+ return 1510.1*exp(-q)/sqrt(u);
+}
 let radial,theta,lightmap,lightW=0,lightH=0;
 function broad(out,s,ax,ay,dir,st,dist,fr,across,glow){
- let first=1536,last=-1;
+ let first=columns,last=-1;
  beam.fill(0);
- for(let k=0;k<1536;k++){
+ for(let k=0;k<columns;k++){
    const rr=radius(k*4,dir);
-   if(!rr||abs(rr-dist)>3*fr)continue;
-   const amp=exp(-((rr-dist)**2)/(fr*fr))*1.38/sqrt(st)*1024;
+   if(!rr||abs(rr-dist)>max(3*fr,3))continue;
+   const amp=tidalWeight(k*4,dir,rr,dist,st);
    if(amp*s[4]<.9)continue;
    beam[k]=amp;if(k<first)first=k;last=k;
  }
@@ -3401,7 +3465,7 @@ function broad(out,s,ax,ay,dir,st,dist,fr,across,glow){
  const angle=atan2(ay,ax),fac=512*st*across*across/(.26*.26);
  lightmap.fill(0);
  for(let i=0;i<size;i++){
-    const r=radial[i];if(r<first-1||r>last+1||r<0||r>=1535)continue;
+    const r=radial[i];if(r<first-1||r>last+1||r<0||r>=columns-1)continue;
     let a=theta[i]-angle;if(a>PI)a-=TAU;else if(a<-PI)a+=TAU;
     const q=a*a*fac;if(q>=4096)continue;
     const k=r|0,b=beam[k]+(beam[k+1]-beam[k])*(r-k);
@@ -3440,14 +3504,14 @@ function tide(out,angle,trail){
      if(fr>1.0 && shadow*.26/(sqrt(st)*across)>tile*1.25){
        broad(out,s,ax,ay,dir,st,dist,fr,across,glow);continue;
      }
-     for(let k=0;k<1536;k++){
+     for(let k=0;k<columns;k++){
        const rad=(k+.5)*step;if(rad<shadow-.5)continue;
        const r=radius(4*k,dir);
-       if(!r||abs(r-dist)>3*fr)continue;
+       if(!r||abs(r-dist)>max(3*fr,3))continue;
        const cx=rad*ax+W/2,cy=H/2-rad*ay;
        const width=max(.65,rad*.26/(sqrt(st)*across)),span=min(2.8*width,rad*PI);
        if(cy<-span-1||cy>H+span+1||cx<-span||cx>W+span)continue;
-       const amp=exp(-((r-dist)**2)/(fr*fr))*1.38/sqrt(st)*1024;
+       const amp=tidalWeight(k*4,dir,r,dist,st);
        if(amp*s[4]<.9)continue;
        const dr=max(1,Math.ceil(step)),da=.82/rad,cs=cos(da),sn=sin(da),u=512/(width*width);
        const c0=cos(-span/rad),s0=sin(-span/rad);
@@ -3458,7 +3522,7 @@ function tide(out,angle,trail){
            px=px*cs-py*sn;py=py*cs+p*sn;
            if(ix<0||ix>=W||iy<0||iy>=H||(ix>=spans[2*iy]&&ix<spans[2*iy+1]))continue;
            const i=iy*W+ix,q=a*a*u|0,f=amp*(gaussian[q]+glow*haze[q]),old=out[i];
-           out[i]=color(max(old&255,tone[f*s[4]|0]),max((old>>>8)&255,tone[f*s[5]|0]),max((old>>>16)&255,tone[f*s[6]|0]));
+           out[i]=color(max(old&255,tone[min(65535,f*s[4]|0)]),max((old>>>8)&255,tone[min(65535,f*s[5]|0)]),max((old>>>16)&255,tone[min(65535,f*s[6]|0)]));
          }
        }
      }
@@ -3468,8 +3532,12 @@ function tide(out,angle,trail){
 const trail=[];
 function updateTrail(t){
   const fract=x=>x-Math.floor(x), cycle=t/16, idx=Math.floor(cycle);
-  function hash(y){let a=fract(idx*123.34),b=fract(y*345.45);const k=a*(a+34.345)+b*(b+34.345);return fract((a+k)*(b+k));}
-  const phase=hash(3.1)*2*Math.PI, inc=(hash(7.7)-.5)*1.1;
+  function hash(y){
+    const f=Math.fround,a=fract(f(f(idx)*f(123.34))),b=fract(f(f(y)*f(345.45)));
+    const k=f(f(a*f(a+f(34.345)))+f(b*f(b+f(34.345))));
+    return fract(f(f(a+k)*f(b+k)));
+  }
+  const phase=hash(3.1)*6.2831, inc=(hash(7.7)-.5)*1.1;
   const smooth=x=>{x=Math.max(0,Math.min(1,x));return x*x*(3-2*x)};
   for(let j=0;j<4;j++){
     const c=fract(cycle)-j*.02, r=15*Math.exp(-2.708*Math.pow(Math.max(0,c),1.3));
@@ -3497,7 +3565,9 @@ function geometry(m){
  }
  if(!paths.length)paths=new F(1536*193*4);
  if(W!==w||H!==h||mesh.length!==(Math.ceil(w/tile)+1)*(Math.ceil(h/tile)+1)*stride||projection.length!==w*h)layout(w,h);
- dx=d/dist;dy=hgt/dist;scale=H*1.5/fov;maxSlope=pitch*1536/scale;
+ columns=params.exact?1536:Math.min(768,Math.max(384,Math.ceil(Math.hypot(W,H)*.35)));
+ pitch=Math.hypot(W,H)*.5/columns;
+ dx=d/dist;dy=hgt/dist;scale=H*1.5/fov;maxSlope=pitch*columns/scale;
  rays(dist);build();detail();
  if(params.ground){
    const [x,y,w,h]=box;
@@ -3507,20 +3577,25 @@ function geometry(m){
      projection[j*W+i]=(params.s.bloom&&(i<spans[j*2]||i>=spans[j*2+1])?min(255,(p+(q-p)*v)*params.s.bloomStrength):0)<<24;
    }
  }else skyPass(projection,0);
- const result={mesh,paths,spans,slices,projection,fine,fineN,box,used,shadow,dx,dy,v:params};
+ const result={mesh,paths,spans,slices,projection,fine,fineN,box,used,shadow,dx,dy,pitch,columns,v:params};
  self.postMessage(result,giveBack(result));
 }
-function move(a,b,k){const q=a+(b-a)*k;return abs(q-b)<.002?b:q}
+function move(a,b,k){const q=a+(b-a)*k;return abs(q-b)<.025?b:q}
 function project(now){
  if(!view||!on||busy)return;
- if(version===config&&sent.d===view.d&&sent.hgt===view.hgt)return;
- const dt=stageTime&&now-stageTime<120?min(.072,(now-stageTime)*.001):.030,k=1-exp(-22*dt);
+ const atTarget=sent&&sent.d===view.d&&sent.hgt===view.hgt;
+ if(version===config&&atTarget&&sent.exact)return;
+ const dt=stageTime?min(.09,(now-stageTime)*.001):.03,k=1-exp(-32*dt);
  const d=view.ground||!sent?view.d:move(sent.d,view.d,k),hgt=view.ground||!sent?view.hgt:move(sent.hgt,view.hgt,k);
- version=config;sent={...view,d,hgt,exact:d===view.d&&hgt===view.hgt};busy=true;stageTime=now;
+ const exact=!!(atTarget&&version===config);
+ version=config;sent={...view,d,hgt,exact};busy=true;stageTime=now;
  meshWorker.postMessage({v:sent,buffers:saved},saved?giveBack(saved):[]);saved=null;
 }
 function receive({data:m}){
  busy=false;
+ if(!on||m.v.ground!==view.ground||m.v.w!==view.w||m.v.h!==view.h){
+   saved=m;sent=null;project(performance.now());return;
+ }
  if(params)saved={mesh,paths,spans,slices,projection,fine};
  if(m.v.ground&&(!params?.ground||params.w!==m.v.w||params.h!==m.v.h||box?.join()!==m.box?.join()))ctx.clearRect(0,0,surface.width,surface.height);
  params=m.v;
@@ -3530,18 +3605,19 @@ function receive({data:m}){
    image=ctx.createImageData(W,H);pixels=new U(image.data.buffer);
    cols=Math.ceil(W/tile)+1;rows=Math.ceil(H/tile)+1;pitch=sqrt(W*W+H*H)/3072;
  }
- ({mesh,paths,spans,slices,projection,fine,fineN,box,used,shadow,dx,dy}=m);
+ if(pitch!==m.pitch)lightW=0;
+ ({mesh,paths,spans,slices,projection,fine,fineN,box,used,shadow,dx,dy,pitch,columns}=m);
  if(!on)return;
  const now=performance.now();if(painted)delay=max(delay,now-stageTime);
  project(now);queue();
 }
-function queue(){if(on&&!scheduled&&params){scheduled=true;self.requestAnimationFrame(frame)}}
+function queue(){if(on&&!scheduled&&params&&params.ground===view.ground){scheduled=true;self.requestAnimationFrame(frame)}}
 function frame(){
  scheduled=false;if(!on)return;
  const now=performance.now(),dt=previous?min(.1,(now-previous)*.001):0;
  previous=now;time+=dt*view.speed;angular+=dt*view.rate;
  rotation=move(rotation,view.rot,1-exp(-dt*25));
- const a=rotation+angular;
+ const a=params.ground?view.rot:rotation+angular;
  render(time,a);if(box)ctx.putImageData(image,0,0,...box);else ctx.putImageData(image,0,0);
  if(!painted){self.postMessage({painted:true});painted=true}
  const end=performance.now();
@@ -3550,7 +3626,7 @@ function frame(){
  if(!first)first=end;
  if(end-first>=2000){
    times.sort((a,b)=>a-b);
-   self.postMessage({ground:params.ground,clock:time,fps:times.length*1000/(end-first),p95:times[floor(.95*times.length)],peak,motionPeak,rev:revision,d:params.d,hgt:params.hgt,rot:rotation,spin:0,delay});
+   self.postMessage({ground:params.ground,w:W,h:H,clock:time,fps:times.length*1000/(end-first),p95:times[floor(.95*times.length)],peak,motionPeak,rev:revision,d:params.d,hgt:params.hgt,rot:rotation,spin:0,delay});
    times=[];peak=motionPeak=delay=0;first=end;
  }
  queue();
@@ -3568,8 +3644,8 @@ self.onmessage=({data:m})=>{
  if(m.pause){on=false;painted=false;first=shown=previous=stageTime=0;times=[];delay=peak=motionPeak=0;return}
  const v=m.view;
  if(!on){time=v.t;rotation=v.rot;angular=v.auto;previous=0}
- if(view&&v.ground!==view.ground){sent=null;angular=v.auto;rotation=v.rot;first=shown=0;times=[]}
- const key=[v.ground,v.w,v.h,JSON.stringify(v.s),v.kelvin,v.fov,v.horizon].join('/');
+ if(view&&v.ground!==view.ground){sent=null;painted=false;angular=v.auto;rotation=v.rot;first=shown=0;times=[]}
+ const key=[v.ground,v.w,v.h,JSON.stringify({...v.s,obsDistance:0}),v.kelvin,v.fov,v.horizon].join('/');
  if(key!==currentKey){currentKey=key;config++;}
  view=v;on=true;revision++;movedAt=performance.now();project(movedAt);queue();
 };
@@ -3577,11 +3653,16 @@ self.onmessage=({data:m})=>{
 }
 const cachedLab=(()=>{
   let broken=false,active=false,signature='',stage,worker,lastAngle=0;
-  let preferCPU=isLowPower,soft=false;
+  const graphics=renderer.getContext(),info=graphics.getExtension('WEBGL_debug_renderer_info');
+  const software=info&&/swiftshader|llvmpipe|software rasterizer|basic render/i.test(graphics.getParameter(info.UNMASKED_RENDERER_WEBGL));
+  let preferCPU=!!software||(!info&&isLowPower),soft=false,budget=1100000;
   const history=[],pool={};
   function select(cpu){
     if(stage&&soft===cpu)return;
-    if(stage){hide();stage.removeAttribute('id')}
+    if(stage){
+      worker.postMessage({pause:true});
+      stage.removeAttribute('id');active=false;signature='';
+    }
     soft=cpu;
     if(!pool[+soft]){init();pool[+soft]={stage,worker};}
     else ({stage,worker}=pool[+soft]);
@@ -3589,7 +3670,7 @@ const cachedLab=(()=>{
     root.classList.toggle('hzn-budget',soft);
   }
   function hide(){
-    if(stage)stage.style.display='none';
+    for(const entry of Object.values(pool))entry.stage.style.display='none';
     canvas.style.opacity='';active=false;signature='';
     if(worker)worker.postMessage({pause:true});
   }
@@ -3610,31 +3691,41 @@ const cachedLab=(()=>{
       if(source!==worker)return;
       if(data.failure){abort({message:data.failure});return;}
       if(!active||broken||document.hidden||!inView)return;
-      if(mode==='tg'&&data.fps){tgStats.disk=data.fps;return}
+      if(mode==='tg'&&data.fps){
+        tgStats.disk=data.fps;
+        if(!soft&&!data.spin&&data.fps<17){preferCPU=true;queueAnimate()}
+        return;
+      }
       if(data.ground&&mode!=='tg')return;
       if(Number.isFinite(data.clock))simTime=data.clock;
       if(data.painted){
-        stage.style.display='block';canvas.style.opacity='0';window.__hznFrame=true;
+        for(const entry of Object.values(pool))entry.stage.style.display=entry.stage===stage?'block':'none';
+        canvas.style.opacity='0';window.__hznFrame=true;
         $('hznRuntime').textContent=(soft?'LIVE · ORBIT · ':'GPU LIVE · ORBIT · ')+canvas.width+'×'+canvas.height;return;
       }
       const status=$('hznRuntime');
       if(status&&data.fps){
         history.push(data.fps.toFixed(1)+'fps p95 '+Math.round(data.p95)+'ms max '+Math.round(data.peak)+'ms move '+Math.round(data.motionPeak)+'ms · r '+data.d.toFixed(1)+' h '+data.hgt.toFixed(1)+' angle '+data.rot.toFixed(2)+' spin '+data.spin+' #'+data.rev+(data.delay?' lens '+Math.round(data.delay)+'ms':''));
-        if(!soft&&!data.spin&&data.fps<28){preferCPU=true;queueAnimate();}
+        if(!soft&&!data.spin&&data.fps<17){preferCPU=true;queueAnimate();}
+        if(soft&&data.fps<27&&budget>310000){
+          budget=Math.max(310000,Math.round(data.w*data.h*Math.max(.55,data.fps/32)));
+          queueAnimate();
+        }
         if(history.length>8)history.shift();
         status.title=history.join(' | ');
-        status.textContent=(soft?'LIVE · ':'GPU LIVE · ')+data.fps.toFixed(1)+' FPS · '+canvas.width+'×'+canvas.height+' · '+state.steps+' RAY STEPS · '+(computeConnected?'REMOTE CONNECTED':'REMOTE OFFLINE');
+        status.textContent=(soft?'ORBIT · ':'GPU · ')+data.fps.toFixed(1)+' FPS · '+data.w+'×'+data.h+' · '+state.steps+' RAY STEPS · '+(computeConnected?'REMOTE CONNECTED':'REMOTE OFFLINE');
       }
     };
-    worker.postMessage(soft?{stage:screen}:{stage:screen,paths:pathFragment,orbit:workerOrbit,full:mainFragment,bright:brightFragment,blur:blurFragment,finish:compositeFragment,noise:noisePixels},[screen]);
+    worker.postMessage(soft?{stage:screen}:{stage:screen,paths:pathFragment,orbit:workerOrbit,full:mainFragment,bright:brightFragment,blur:blurFragment,finish:compositeFragment},[screen]);
   }
   function schedule(t,angle,tg){
     if(broken||!canvas.transferControlToOffscreen||!window.Worker||uniforms.uRemoteKerrActive.value){
       if(active){hide();perfLast=0;perfFrames=0;}return false;
     }
     try{
-      select((tg||preferCPU)&&Math.abs(state.spin)<.0001);
-      const w=canvas.width,h=canvas.height;
+      select(preferCPU&&Math.abs(state.spin)<.0001);
+      const scale=soft?Math.min(1,Math.sqrt((tg?Math.max(520000,budget):budget)/(canvas.width*canvas.height))):1;
+      const w=Math.max(2,Math.round(canvas.width*scale)),h=Math.max(2,Math.round(canvas.height*scale));
       lastAngle=angle-dragAngle;
       const sig=[w,h,tg,tg?curDist:0,tg?curH:dragHeight,tg?angle:dragAngle,simSpeed,state.obsDistance,JSON.stringify(state),uniforms.uFov.value,uniforms.uHor.value,uniforms.uBaseKelvin.value].join(':');
       if(sig!==signature||!active){
@@ -3644,9 +3735,7 @@ const cachedLab=(()=>{
       return true;
     }catch(err){abort(err);return false;}
   }
-  return {schedule,reset(){if(active)hide()},input(){
-    if(active&&!document.hidden&&inView&&mode==='lab')schedule(simTime,dragAngle+(reducedMotion?0:clock.getElapsedTime()*.03),false);
-  }};
+  return {schedule,reset(){if(active)hide()}};
 })();
 
 // Time the object loop independently of the accretion disk. Count a frame only
