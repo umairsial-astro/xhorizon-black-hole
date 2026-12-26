@@ -266,6 +266,7 @@
   var started=Date.now(),closed=false;
   function finish(){if(closed)return;closed=true;f.style.width="100%";l.className=l.className.replace(/\bloading\b/g,"").trim()+" ready";setTimeout(function(){l.className+=" done"},420)}
   function tick(){
+    if(window.__hznGraphicsFailed)return;
     var p=8;
     if(document.readyState!=="loading")p=24;
     if(window.__hznEngineReady)p=76;
@@ -569,7 +570,44 @@ function updateStats(){
    THREE.JS SETUP
    ========================================================================= */
 const canvas = $('hzn-canvas');
-const renderer = new THREE.WebGLRenderer({ canvas, antialias:false, powerPreference:'high-performance' });
+function showGraphicsFallback() {
+  const loader = document.getElementById('xhLoader');
+  window.__hznGraphicsFailed = true;
+  loader.className = 'xh-loader';
+  loader.removeAttribute('aria-hidden');
+  loader.style.overflow = 'auto';
+  loader.innerHTML = `<section style="width:min(92vw,460px);padding:24px;color:white;line-height:1.55;text-align:left;font:16px/1.55 Arial,sans-serif">
+    <h1 style="font-size:24px">Black Hole Lab</h1>
+    <p role="alert">The 3D view could not start. Check that WebGL 2 and hardware acceleration are available, then retry.</p>
+    <h2 style="font-size:18px">Explore a non-rotating black hole</h2>
+    <label for="xhMass">Mass in solar masses</label>
+    <input id="xhMass" type="number" min="0.01" max="1000000000000" step="any" value="10" style="display:block;width:100%;padding:12px;background:#181818;color:white;border:1px solid #aaa;font-size:16px">
+    <p><output for="xhMass" id="xhRadius" aria-live="polite"></output></p>
+    <p>Schwarzschild radius = 2GM/c². Doubling the mass doubles the radius of the event horizon.</p>
+    <button type="button" style="background:white;color:black;border:0;border-radius:28px;padding:14px 22px;font-size:16px;cursor:pointer">Retry 3D view</button>
+  </section>`;
+  const mass = loader.querySelector('#xhMass');
+  const result = loader.querySelector('#xhRadius');
+  function updateRadius() {
+    const value = mass.valueAsNumber;
+    result.textContent = Number.isFinite(value) && value >= 0.01 && value <= 1e12
+      ? 'Event horizon radius ≈ ' + (2.95325 * value).toLocaleString('en-US',{maximumSignificantDigits:5}) + ' km'
+      : 'Enter a mass from 0.01 to 1 trillion solar masses.';
+  }
+  mass.addEventListener('input', updateRadius);
+  loader.querySelector('button').onclick = () => location.reload();
+  updateRadius();
+  const lab = document.getElementById('hznRuntime');
+  if (lab) lab.textContent = '3D unavailable';
+  mass.focus({preventScroll:true});
+}
+let renderer;
+try {
+  renderer = new THREE.WebGLRenderer({ canvas, antialias:false, powerPreference:'high-performance' });
+} catch (error) {
+  showGraphicsFallback();
+  throw error;
+}
 let DPR = Math.min(window.devicePixelRatio || 1, innerWidth<=760 ? 2.25 : 1.75, Math.sqrt(3200000 / Math.max(1,innerWidth*innerHeight)));
 const pixelScale = budget => Math.min(1, Math.sqrt(budget / (innerWidth*innerHeight))/DPR);
 // Keep the final composite and overlay sharp. Adapt only the costly geodesic pass.
